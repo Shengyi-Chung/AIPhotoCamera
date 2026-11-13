@@ -11,8 +11,8 @@ android {
         applicationId = "com.aiaa4435.camera"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "P2-v9"
+        versionCode = 24
+        versionName = "P4-v5"
 
         // 只打包真机架构：ML Kit 的 native 库每个 ABI 约 6~12 MB，
         // 四个 ABI 全打进去 APK 会到 52 MB；去掉 x86/x86_64（模拟器专用）能省 23 MB。
@@ -68,11 +68,9 @@ dependencies {
     implementation("androidx.camera:camera-video:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
 
-    // P3：主体检测 + 帧间跟踪。
-    // 用 bundled 版本（模型打包进 APK，离线可用，不需要首次联网下载）。
-    // 注意：不要引入 object-detection-custom —— 它会把完整训练框架
-    // （TensorFlow Lite + 图像处理全家桶）拖进来，APK 从 6MB 涨到 52MB。
-    implementation("com.google.mlkit:object-detection:17.0.2")
+    // 注意：不引入物体检测模型（ML Kit object-detection / MediaPipe object detection）。
+    // 实拍验证过：COCO 80 类覆盖不了用户拍的日常物品（笔记本会被说成"书"或"电视"），
+    // 说错名称比不说更伤信任。改用显著性检测（纯算法，零依赖）。
 
     testImplementation("junit:junit:4.13.2")
 }

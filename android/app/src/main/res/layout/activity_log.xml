@@ -63,6 +63,19 @@
             android:textSize="11sp" />
 
         <Button
+            android:id="@+id/btnDiag"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_calib_button"
+            android:minWidth="0dp"
+            android:paddingHorizontal="12dp"
+            android:text="诊断"
+            android:textColor="#FFC44C"
+            android:textSize="11sp" />
+
+        <Button
             android:id="@+id/btnClose"
             style="?android:attr/borderlessButtonStyle"
             android:layout_width="wrap_content"

@@ -31,12 +31,16 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import com.aiaa4435.camera.databinding.ActivityMainBinding
-import com.aiaa4435.camera.detect.AnchorStabilizer
-import com.aiaa4435.camera.detect.CompositionAdvisor
+import com.aiaa4435.camera.detect.CandidateFrames
+import com.aiaa4435.camera.detect.CompositionScorer
 import com.aiaa4435.camera.detect.FrameAnalyzer
 import com.aiaa4435.camera.detect.FrameMetrics
+import com.aiaa4435.camera.detect.MotionDetector
+import com.aiaa4435.camera.detect.PreferenceLearner
+import com.aiaa4435.camera.detect.ScoreSmoother
 import com.aiaa4435.camera.detect.Subject
-import com.aiaa4435.camera.detect.SubjectDetector
+import com.aiaa4435.camera.detect.SubjectPipeline
+import com.aiaa4435.camera.detect.TierIndicator
 import com.aiaa4435.camera.log.AppLog
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -60,31 +64,30 @@ class MainActivity : AppCompatActivity() {
     // P2-a：帧分析
     private val frameAnalyzer = FrameAnalyzer()
     private var hudVisible = true
+    private var perfVisible = false
 
-    // P3：主体检测
-    private val subjectDetector = SubjectDetector()
-    private var lastSubjects: List<Subject> = emptyList()
-    private var lastSubjectMs = 0L
-    /** 用户是否手动锁定过主体（锁定后不再自动跟随"最突出"的那个） */
-    private var manualLock = false
-    /** 当前锁定/跟随的主体，用来判断实时流有没有跟丢 */
-    private var lockedSubject: Subject? = null
-    /** 诊断：实时流已回调的帧数（不涨 = 检测根本没跑） */
-    private var subjectFrameCount = 0
-    /** 诊断：最近一次检测的错误信息 */
+    // P3：显著区域检测 + 构图评分
+    private val subjectPipeline = SubjectPipeline()
+    /** 当前显著区域（AI 认为的视觉焦点） */
+    private var salient: Subject? = null
+    /** 当前构图得分 */
+    private var score: CompositionScorer.Score? = null
+    /** 最近一次检测耗时 */
+    private var lastDetectMs = 0L
+    /** 检测错误信息 */
     private var lastSubjectError: String? = null
+    /** 分数平滑器：抑制分数快速跳动 */
+    private val scoreSmoother = ScoreSmoother()
+    /** 运动检测：区分手抖 / 微调 / 真实移动，决定何时更新分数 */
+    private val motionDetector = MotionDetector()
+    /** 档位 + 趋势指示器 */
+    private val tierIndicator = TierIndicator()
+    /** 最佳构图当前是否显示 */
+    private var bestFrameVisible = false
 
-    /** 实点稳定器：抑制框抖动传导到实点 */
-    private val anchorStabilizer = AnchorStabilizer()
-    /** 诊断：本帧实点位移（归一化），用来量化抖动 */
-    private var lastAnchorJitter = 0f
-    private var prevAnchorX = Float.NaN
-    private var prevAnchorY = Float.NaN
-
-    /** 待处理的点击选主体请求 */
-    @Volatile private var pickRequested = false
-    @Volatile private var pickTapX = 0.5f
-    @Volatile private var pickTapY = 0.5f
+    // P4：个性化偏好学习（P-Module）
+    private val prefLearner = PreferenceLearner()
+    private lateinit var prefStore: PreferenceStore
 
     // P2-b2：水平仪 + 校准
     private lateinit var sensorLevel: SensorLevel
@@ -101,6 +104,12 @@ class MainActivity : AppCompatActivity() {
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var flashMode = ImageCapture.FLASH_MODE_AUTO
     private var showGrid = true
+    /** 三分线开关（和网格共用同一组线，任一开启即显示） */
+    private var showThirds = false
+    /** 构图评分开关 */
+    private var showScore = true
+    /** 水平仪开关 */
+    private var showLevel = false
 
     private var minZoom = 1f
     private var maxZoom = 1f
@@ -134,6 +143,10 @@ class MainActivity : AppCompatActivity() {
 
         sensorLevel = SensorLevel(this)
         calibration = LevelCalibration(this)
+        prefStore = PreferenceStore(this)
+        prefStore.load(prefLearner)
+        // 恢复上次学到的权重，否则今天学到的东西明天就忘了
+        CompositionScorer.setPersonalWeights(prefLearner.weights)
 
         setupGestures()
         setupButtons()
@@ -168,8 +181,6 @@ class MainActivity : AppCompatActivity() {
 
             override fun onSingleTapUp(e: MotionEvent): Boolean {
                 tapToFocus(e.x, e.y)
-                // 点击同时也是"指定主体"：请求一次静态图检测，看这里有什么物体
-                requestPick(e.x, e.y)
                 return true
             }
 
@@ -200,24 +211,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     /* ==================== 对焦 ==================== */
-
-    /**
-     * 请求一次"点击选主体"：把点击位置传给分析线程，
-     * 下一帧到了就用静态图检测找那里的物体。
-     */
-    private fun requestPick(x: Float, y: Float) {
-        val n = normalizePoint(x, y)
-        pickTapX = n.first
-        pickTapY = n.second
-        pickRequested = true
-    }
-
-    /** 把屏幕触点换算成画面内的归一化坐标（0..1），用于主体选择 */
-    private fun normalizePoint(x: Float, y: Float): Pair<Float, Float> {
-        val w = binding.previewView.width.toFloat().takeIf { it > 0f } ?: 1f
-        val h = binding.previewView.height.toFloat().takeIf { it > 0f } ?: 1f
-        return (x / w).coerceIn(0f, 1f) to (y / h).coerceIn(0f, 1f)
-    }
 
     private fun tapToFocus(x: Float, y: Float) {
         val cam = camera ?: return
@@ -304,29 +297,20 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread { updateHud(m) }
         }
 
-        // 实时主体检测（单目标，稳定）
-        subjectDetector.onStreamSubjects = { list, ms ->
-            runOnUiThread { handleSubjects(list, ms) }
+        // 显著区域检测结果
+        subjectPipeline.onSalient = { s, ms ->
+            runOnUiThread { onSalientResult(s, ms) }
         }
-        subjectDetector.onError = { msg ->
+        subjectPipeline.onError = { msg ->
             runOnUiThread {
                 lastSubjectError = msg
-                AppLog.e("Detector", "检测失败: $msg")
+                AppLog.e("Saliency", "检测失败: $msg")
             }
         }
-        // 点击选主体（静态图多目标，只在点击时跑一次）
-        subjectDetector.onPickResult = { picked ->
-            runOnUiThread { onSubjectPicked(picked) }
-        }
-        // 几何检测和主体检测共用同一帧；主体检测处理完才 close
+
+        // 单条分析流：显著性检测先跑，几何检测用剩下的时间
         frameAnalyzer.frameTap = { image, onDone ->
-            // 有待处理的点击？优先跑静态图检测（低频，不担心延迟）
-            if (pickRequested) {
-                pickRequested = false
-                subjectDetector.pickAt(image, pickTapX, pickTapY, onDone)
-            } else {
-                subjectDetector.submit(image, onDone)
-            }
+            subjectPipeline.submit(image, onDone)
         }
 
         binding.hud.setOnClickListener {
@@ -336,148 +320,122 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 自动锁定：把当前帧检测到的主体立刻锁住，并显示框和实点。
+     * 显著区域检测结果 → 更新画面和分数。
      *
-     * 用途：
-     *  - 测试：确认检测链路通了（框/实点能显示）
-     *  - 兜底：用户不想点屏幕时的一键锁定
+     * ## 更新策略
      *
-     * 如果之后用户点屏幕，仍然听从用户的选择（[onSubjectPicked] 会覆盖）。
+     * 不是每帧都刷新分数——那样数字每 50ms 跳一次，用户根本读不清。
+     * 而是：
+     *  1. [motionDetector] 判断用户是"手抖 / 微调 / 移动"
+     *  2. **只在停稳时**计算并更新分数
+     *  3. 移动中显示 `—` + "移动中…"
+     *
+     * 这样数字变化频率从 20Hz 降到"每次停稳 1 次"。
      */
-    private fun autoLockSubject() {
-        val current = lockedSubject ?: lastSubjects.firstOrNull()
-        if (current == null) {
-            Toast.makeText(this, "没检测到主体，换个角度试试", Toast.LENGTH_SHORT).show()
-            return
+    private fun onSalientResult(s: Subject?, ms: Long) {
+        salient = s
+        lastDetectMs = ms
+
+        val hValid = frameAnalyzer.horizonConfidence > 0.2f
+        val hAngle = frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg
+
+        // 1. 更新运动状态（手抖 / 微调 / 移动）
+        val level = motionDetector.update(s?.cx, s?.cy)
+        val moving = level == MotionDetector.MotionLevel.MOVING
+
+        // 2. 显著区框始终跟随（用户需要看到 AI 盯着哪）
+        binding.subjectOverlay.update(s)
+
+        // 3. 只有停稳且到达刷新间隔，才算新分数
+        if (motionDetector.shouldRefresh()) {
+            val raw = CompositionScorer.score(s, hAngle, hValid)
+            val changed = scoreSmoother.push(raw.total)
+            score = raw
+
+            if (changed) {
+                tierIndicator.push(scoreSmoother.display)
+                renderScoreBar(s, raw, moving = false)
+            } else if (s == null) {
+                renderScoreBar(null, null, moving = false)
+            }
+        } else if (!motionDetector.settled) {
+            // 移动中：档位显示 —，进度条保持灰色
+            renderScoreBar(s, score, moving = true)
         }
-        manualLock = true
-        lockedSubject = current
-        binding.subjectOverlay.setSubject(current)
-        val advice = CompositionAdvisor.advise(current)
-        binding.subjectOverlay.setAnchor(
-            advice.anchorX, advice.anchorY, advice.alreadyGood, advice.hint
-        )
-        anchorStabilizer.reset()
-        prevAnchorX = Float.NaN
-        prevAnchorY = Float.NaN
-        AppLog.i("Lock", "自动锁定 主体(${fmt2(current.cx)},${fmt2(current.cy)}) 实点(${fmt2(advice.anchorX)},${fmt2(advice.anchorY)})")
-        Toast.makeText(this, "已锁定主体", Toast.LENGTH_SHORT).show()
+
+        // 4. 最佳构图框跟随更新
+        if (bestFrameVisible) {
+            val best = CandidateFrames.generate(s, hAngle).firstOrNull()
+            binding.subjectOverlay.showBestFrame(best)
+        }
     }
 
     /**
-     * 实时流结果。现在实时流是**单目标模式**，返回 0 或 1 个对象 = 检测器认为最突出的那个。
+     * 渲染底部评分条。
      *
-     * 三种情况：
-     *  1. **用户手动锁定过** → 只有当实时流里的物体跟锁定物体**位置基本重合**时才更新框，
-     *     否则视为"检测器跟丢了/跳到别的物体了"，保持锁定框不动。
-     *     这是防止锁定被实时流无意中覆盖的关键。
-     *  2. 没有手动锁定 → 直接跟随实时流（自动模式）。
-     *  3. 实时流没检测到 → 保留上一次的框一小段时间，避免框闪一下就消失。
+     * 评分放在控制面板里而不是画面上——画面区域应该全部留给取景。
      */
-    private fun handleSubjects(list: List<Subject>, ms: Long) {
-        lastSubjectMs = ms
-        subjectFrameCount++
-        val detected = list.firstOrNull()
+    private fun renderScoreBar(
+        s: Subject?,
+        sc: CompositionScorer.Score?,
+        moving: Boolean
+    ) {
+        if (!showScore) {
+            binding.scoreBar.visibility = View.GONE
+            return
+        }
+        binding.scoreBar.visibility = View.VISIBLE
 
-        // 每 30 帧记一次，既能回溯又不刷屏
-        if (subjectFrameCount % 30 == 0) {
-            AppLog.d(
-                "Stream",
-                "帧#$subjectFrameCount 检测${list.size}个 耗时${ms}ms " +
-                    "框=${detected?.let { "(${fmt2(it.cx)},${fmt2(it.cy)}) ${fmt2(it.width)}x${fmt2(it.height)}" } ?: "无"}"
-            )
+        // 档位文字
+        val tierColor = when {
+            s == null || moving -> Color.parseColor("#66FFFFFF")
+            tierIndicator.tier == TierIndicator.Tier.EXCELLENT -> Color.parseColor("#3FD6C0")
+            tierIndicator.tier == TierIndicator.Tier.GOOD -> Color.parseColor("#96D26E")
+            else -> Color.parseColor("#FFC84C")
         }
 
-        val toShow: Subject? = when {
-            manualLock && lockedSubject != null -> {
-                // 只有确认是同一个物体才更新（重叠度够高），否则保持锁定
-                if (detected != null && overlaps(lockedSubject!!, detected)) {
-                    lockedSubject = detected
-                    detected
-                } else {
-                    lockedSubject   // 跟丢了也继续显示锁定框，等它回来
-                }
-            }
-            else -> {
-                lockedSubject = detected
-                detected
-            }
+        binding.tierLabel.text = when {
+            s == null -> "—"
+            moving -> "—"
+            tierIndicator.tier != null -> tierIndicator.tier!!.label
+            else -> "—"
         }
+        binding.tierLabel.setTextColor(tierColor)
 
-        if (toShow != null) {
-            lastSubjects = list
-            binding.subjectOverlay.setSubject(toShow)
+        // 趋势
+        val showTrend = !moving && s != null && tierIndicator.isTrendVisible()
+        binding.trendLabel.text = if (showTrend) tierIndicator.trendSymbol() else ""
 
-            val advice = CompositionAdvisor.advise(toShow)
-
-            // 稳定化：框抖不再直接传导到实点
-            val (ax, ay) = anchorStabilizer.stabilize(
-                toShow.cx, toShow.cy, advice.anchorX, advice.anchorY
-            )
-
-            binding.subjectOverlay.setAnchor(ax, ay, advice.alreadyGood, advice.hint)
-
-            // 诊断：记录实点本帧位移量
-            if (!prevAnchorX.isNaN()) {
-                lastAnchorJitter = kotlin.math.hypot(ax - prevAnchorX, ay - prevAnchorY)
-            }
-            prevAnchorX = ax
-            prevAnchorY = ay
-
-            // 只在实点真的更新时打日志，避免刷屏
-            if (anchorStabilizer.lastUpdated) {
-                AppLog.d(
-                    "Anchor",
-                    "更新 主体(${fmt2(toShow.cx)},${fmt2(toShow.cy)}) " +
-                        "实点(${fmt2(ax)},${fmt2(ay)}) " +
-                        "抖动${fmt2(lastAnchorJitter)} 累计${anchorStabilizer.updateCount}"
-                )
-            }
+        // 四条进度条
+        val values = if (s == null || moving || sc == null) {
+            floatArrayOf(0f, 0f, 0f, 0f)
         } else {
-            lastSubjects = emptyList()
-            binding.subjectOverlay.setSubject(null)
-            binding.subjectOverlay.clearAnchor()
-            anchorStabilizer.reset()
-            prevAnchorX = Float.NaN
-            prevAnchorY = Float.NaN
+            floatArrayOf(sc.thirds, sc.size, sc.boundary, sc.level)
         }
-    }
-
-    private fun fmt2(v: Float) = String.format(Locale.US, "%.3f", v)
-
-    /** 两个框是否基本重合（用中心距离 + 尺寸相近度判断，够用且便宜） */
-    private fun overlaps(a: Subject, b: Subject): Boolean {
-        val dx = a.cx - b.cx
-        val dy = a.cy - b.cy
-        val dist = kotlin.math.hypot(dx, dy)
-        val sizeRatio = if (a.area > 0f) b.area / a.area else 1f
-        return dist < 0.18f && sizeRatio > 0.45f && sizeRatio < 2.2f
-    }
-
-    /**
-     * 用户点击后，静态图检测的结果：明确锁定这个主体。
-     * @param picked 点击处找到的物体，null = 那里没有物体
-     */
-    private fun onSubjectPicked(picked: Subject?) {
-        if (picked == null) {
-            // 点的位置没有可识别物体：保持当前锁定不变，只做对焦
-            AppLog.w("Pick", "点击处没找到物体 (${fmt2(pickTapX)},${fmt2(pickTapY)})")
-            return
+        val bars = listOf(binding.barThirds, binding.barSize, binding.barBoundary, binding.barLevel)
+        for (i in bars.indices) {
+            bars[i].progress = (values[i] * 100).toInt()
         }
-        manualLock = true
-        lockedSubject = picked
-        binding.subjectOverlay.setSubject(picked)
-        val advice = CompositionAdvisor.advise(picked)
-        binding.subjectOverlay.setAnchor(
-            advice.anchorX, advice.anchorY, advice.alreadyGood, advice.hint
-        )
-        anchorStabilizer.reset()
-        prevAnchorX = Float.NaN
-        prevAnchorY = Float.NaN
-        AppLog.i("Pick", "点击锁定 主体(${fmt2(picked.cx)},${fmt2(picked.cy)}) 实点(${fmt2(advice.anchorX)},${fmt2(advice.anchorY)})")
+
+        // 建议文字
+        binding.scoreAdvice.text = when {
+            s == null -> "对准物体"
+            moving -> "移动中…"
+            sc != null -> sc.advice
+            else -> ""
+        }
     }
 
     private fun updateHud(m: FrameMetrics) {
+        // 水平仪叠加层：只在用户开启时更新（在画面中央画一条代表地平线的线）
+        if (showLevel) {
+            val levelValid = m.horizonConfidence > 0.2f
+            binding.gridOverlay.updateLevel(
+                m.horizonAngle - calibration.sensorOffsetDeg,
+                levelValid
+            )
+        }
+
         if (hudVisible) {
             val hOk = m.horizonConfidence > 0.2f
             val vOk = m.verticalConfidence > 0.2f
@@ -495,13 +453,31 @@ class MainActivity : AppCompatActivity() {
                     append("水平仪 不可用\n")
                 }
 
-                // 主体（诊断用：能看到检测到底有没有在跑）
-                append("主体 帧#").append(subjectFrameCount)
-                append(" ").append(lastSubjects.size).append("个")
-                append(" ").append(lastSubjectMs).append("ms")
-                if (manualLock) append(" 锁定")
-                if (lastSubjectError != null) append("\n错误: ").append(lastSubjectError)
+                // 显著区域（诊断用）
+                append("显著区 ").append(if (salient != null) "有" else "无")
+                append("  ").append(lastDetectMs).append("ms\n")
+
+                // 运动检测：这是调手抖阈值的依据
+                val disp = motionDetector.lastDisplacement * 100f
+                val levelName = when (motionDetector.lastLevel) {
+                    MotionDetector.MotionLevel.STILL -> "手抖"
+                    MotionDetector.MotionLevel.ADJUSTING -> "微调"
+                    MotionDetector.MotionLevel.MOVING -> "移动"
+                }
+                append(String.format(Locale.US, "位移 %.1f%%  [%s]", disp, levelName))
+                if (motionDetector.settled) append(" 停稳")
                 append('\n')
+
+                // 阈值参考（方便现场调整）
+                append(String.format(
+                    Locale.US,
+                    "阈值 %.1f%% / %.1f%%\n",
+                    motionDetector.jitterThreshold * 100f,
+                    motionDetector.movingThreshold * 100f
+                ))
+
+                score?.let { append("分数 ").append(it.total).append('\n') }
+                if (lastSubjectError != null) append("错误: ").append(lastSubjectError).append('\n')
 
                 // 相机画面检测（受场景影响，仅供参考）
                 append("画面线 ").append(signed1(m.horizonAngle - calibration.sensorOffsetDeg)).append("°")
@@ -544,14 +520,61 @@ class MainActivity : AppCompatActivity() {
         binding.btnCalibCancel.setOnClickListener { exitCalibration() }
         updateCalibrateButton()
 
-        // 自动锁定：立即用当前实时流的检测结果锁住主体（测试/兜底用）
-        binding.btnAutoLock.setOnClickListener { autoLockSubject() }
+        // 最佳构图：点一下显示推荐的取景框，再点一下隐藏
+        binding.btnBest.setOnClickListener { toggleBestFrame() }
 
-        // 点头部 HUD 开关数据；长按 HUD 打开日志查看器
+        // 日志查看器：明确的按钮入口（长按 HUD 也保留）
+        binding.btnOpenLog.setOnClickListener {
+            startActivity(Intent(this, LogActivity::class.java))
+        }
+
         binding.hud.setOnLongClickListener {
             startActivity(Intent(this, LogActivity::class.java))
             true
         }
+    }
+
+    /**
+     * 切换"最佳构图"显示。
+     *
+     * 设计取舍：**不常驻显示**。
+     * 常驻会变成"AI 一直在指挥你"，用户会失去探索感。
+     * 做成按需按钮：用户自己探索，需要建议时才点一下。
+     */
+    private fun toggleBestFrame() {
+        bestFrameVisible = !bestFrameVisible
+
+        if (!bestFrameVisible) {
+            binding.subjectOverlay.hideBestFrame()
+            binding.btnBest.setTextColor(Color.parseColor("#3FD6C0"))
+            binding.btnBest.text = "最佳构图"
+            return
+        }
+
+        val s = salient
+        if (s == null) {
+            Toast.makeText(this, "先对准一个物体", Toast.LENGTH_SHORT).show()
+            bestFrameVisible = false
+            return
+        }
+
+        val hAngle = frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg
+        val best = CandidateFrames.generate(s, hAngle).firstOrNull()
+        if (best == null) {
+            Toast.makeText(this, "暂时没有更好的构图建议", Toast.LENGTH_SHORT).show()
+            bestFrameVisible = false
+            return
+        }
+
+        binding.subjectOverlay.showBestFrame(best)
+        binding.btnBest.setTextColor(Color.WHITE)
+        binding.btnBest.text = "隐藏建议"
+
+        Toast.makeText(
+            this,
+            "推荐构图 ${best.score} 分 · 移动手机让画面与青框重合",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun refreshCalibrationTilt() {
@@ -660,6 +683,76 @@ class MainActivity : AppCompatActivity() {
 
     /* ==================== 相机 ==================== */
 
+    /**
+     * 绑定相机流，失败时逐级降级。
+     *
+     * 教训来自 v16：我同时绑了两条不同分辨率的 ImageAnalysis，
+     * 真机直接报 "No supported surface combination is found for camera"，
+     * 整个相机都打不开了。
+     *
+     * 现在改成：先试高分辨率，失败就退到低分辨率，再失败就只绑预览 + 拍照
+     * （至少相机能用）。每次降级都记日志，方便排查。
+     */
+    private fun tryBind(preview: Preview, capture: ImageCapture, selector: CameraSelector): Boolean {
+        val provider = cameraProvider ?: return false
+
+        // 第 1 档：640×480 分析流。
+        // 为什么不再用 1280×720：EfficientDet 的输入尺寸固定（Lite0 约 320×320），
+        // 喂更大的图只会让预处理变慢，框并不会更准。这是上一版的错误假设。
+        var ok = attemptBind(provider, selector, preview, capture, 640, 480)
+        if (ok) return true
+
+        // 第 2 档：320×240（更低，保证能跑）
+        AppLog.w("Camera", "640x480 绑定失败，降级到 320x240")
+        ok = attemptBind(provider, selector, preview, capture, 320, 240)
+        if (ok) return true
+
+        // 第 3 档：不绑分析流，至少能预览和拍照
+        AppLog.e("Camera", "分析流均绑定失败，改为只绑定预览+拍照")
+        return runCatching {
+            provider.unbindAll()
+            camera = provider.bindToLifecycle(this, selector, preview, capture)
+            true
+        }.getOrElse {
+            AppLog.e("Camera", "彻底绑定失败: ${it.message}")
+            false
+        }
+    }
+
+    private fun attemptBind(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        preview: Preview,
+        capture: ImageCapture,
+        w: Int, h: Int
+    ): Boolean = runCatching {
+        provider.unbindAll()
+
+        val analysis = ImageAnalysis.Builder()
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+            .setResolutionSelector(
+                androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        androidx.camera.core.resolutionselector.ResolutionStrategy(
+                            android.util.Size(w, h),
+                            androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                        )
+                    )
+                    .build()
+            )
+            .build()
+            .also { it.setAnalyzer(analysisExecutor, frameAnalyzer) }
+
+        camera = provider.bindToLifecycle(this, selector, preview, capture, analysis)
+        imageAnalysis = analysis
+        AppLog.i("Camera", "绑定成功 ${w}x${h}")
+        true
+    }.getOrElse {
+        AppLog.w("Camera", "${w}x${h} 绑定失败: ${it.message}")
+        false
+    }
+
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
@@ -670,29 +763,27 @@ class MainActivity : AppCompatActivity() {
                     it.setSurfaceProvider(binding.previewView.surfaceProvider)
                 }
 
-                imageCapture = ImageCapture.Builder()
+                val capture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .setFlashMode(flashMode)
                     .build()
+                imageCapture = capture
 
-                // P2/P3：逐帧分析。
-                // 几何检测（便宜，每帧跑）+ 主体检测（ML Kit，内部限流到 ~5fps）
-                // 共用一个分析器：FrameAnalyzer 在 close 之前把帧交给主体检测，
-                // 避免开两条 ImageAnalysis 抢同一条相机管线。
-                imageAnalysis = ImageAnalysis.Builder()
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-                    .build()
-                    .also { analysis ->
-                        analysis.setAnalyzer(analysisExecutor, frameAnalyzer)
-                    }
+                // 分析流的构建与绑定都在 tryBind 里完成（含降级逻辑），
+                // 这里只负责预览和拍照。
 
                 val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
 
-                cameraProvider?.unbindAll()
-                camera = cameraProvider?.bindToLifecycle(
-                    this, selector, preview, imageCapture, imageAnalysis
-                )
+                // 绑定失败时自动降级重试，避免"相机完全打不开"
+                val bound = tryBind(preview, capture, selector)
+                if (!bound) {
+                    Toast.makeText(
+                        this,
+                        "相机启动失败，请重试或换一台设备",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@addListener
+                }
 
                 setupZoomRange()
                 setupExposure()
@@ -760,46 +851,235 @@ class MainActivity : AppCompatActivity() {
             currentZoom = 1f
             binding.focusRing.clear()
             binding.subjectOverlay.clear()
-            lastSubjects = emptyList()
-            manualLock = false
+            salient = null
+            score = null
             startCamera()
         }
 
-        // 闪光：整颗胶囊都可以点（图标 + 文字）
-        val toggleFlash = View.OnClickListener {
-            flashMode = when (flashMode) {
-                ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
-                ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_OFF
-                else -> ImageCapture.FLASH_MODE_AUTO
-            }
-            imageCapture?.flashMode = flashMode
-            applyFlashUi()
-        }
-        binding.btnFlash.setOnClickListener(toggleFlash)
-        binding.flashBox.setOnClickListener(toggleFlash)
-        applyFlashUi()
+        setupSettingsPanel()
+    }
 
-        binding.btnGrid.setOnClickListener {
+    /* ==================== 折叠设置面板 ==================== */
+
+    /**
+     * 顶部折叠设置面板。
+     *
+     * 把闪光灯、网格、三分线、评分、水平仪这些"不是每次都要调"的开关
+     * 收进一个面板，收起来后画面只剩取景。
+     */
+    private fun setupSettingsPanel() {
+        binding.btnSettings.setOnClickListener { setSettingsOpen(true) }
+        binding.btnSettingsClose.setOnClickListener { setSettingsOpen(false) }
+
+        binding.toggleGrid.setOnClickListener {
             showGrid = !showGrid
-            binding.gridOverlay.showGrid = showGrid
-            binding.btnGrid.alpha = if (showGrid) 1f else 0.45f
+            applyGridVisibility()
+            styleToggle(binding.toggleGrid, showGrid)
+        }
+        styleToggle(binding.toggleGrid, showGrid)
+
+        binding.toggleThirds.setOnClickListener {
+            showThirds = !showThirds
+            applyGridVisibility()
+            styleToggle(binding.toggleThirds, showThirds)
+        }
+        styleToggle(binding.toggleThirds, showThirds)
+
+        binding.toggleScore.setOnClickListener {
+            showScore = !showScore
+            styleToggle(binding.toggleScore, showScore)
+            renderScoreBar(salient, score, moving = false)
+        }
+        styleToggle(binding.toggleScore, showScore)
+
+        binding.toggleLevel.setOnClickListener {
+            showLevel = !showLevel
+            binding.gridOverlay.showLevel = showLevel
+            styleToggle(binding.toggleLevel, showLevel)
+        }
+        styleToggle(binding.toggleLevel, showLevel)
+
+        binding.flashAuto.setOnClickListener { setFlashMode(ImageCapture.FLASH_MODE_AUTO) }
+        binding.flashOn.setOnClickListener { setFlashMode(ImageCapture.FLASH_MODE_ON) }
+        binding.flashOff.setOnClickListener { setFlashMode(ImageCapture.FLASH_MODE_OFF) }
+        updateFlashButtons()
+
+        binding.btnTeachGood.setOnClickListener { onTeachPreference(liked = true) }
+        binding.btnTeachBad.setOnClickListener { onTeachPreference(liked = false) }
+        binding.btnPrefReset.setOnClickListener {
+            prefLearner.reset()
+            prefStore.clear()
+            CompositionScorer.setPersonalWeights(null)
+            renderPrefStatus()
+            score = salient?.let {
+                CompositionScorer.score(
+                    it,
+                    frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg,
+                    frameAnalyzer.horizonConfidence > 0.2f
+                )
+            }
+            renderScoreBar(salient, score, moving = false)
+            Toast.makeText(this, "已忘掉全部偏好", Toast.LENGTH_SHORT).show()
+        }
+        renderPrefStatus()
+    }
+
+    /**
+     * 用户告诉系统"这个构图好/不好"——个性化学习的唯一数据来源。
+     *
+     * ## 为什么反馈按钮放在设置面板里，不放在取景框上
+     *
+     * 调研里 57% 的人担心"被系统打扰"。如果在取景画面常驻"好/不好"两个按钮，
+     * 用户每拍一张都会被要求评价一次，这是负担而不是帮助。
+     *
+     * 放进设置面板 = 用户主动想教它的时候才教。
+     * 代价是反馈量少、学得慢，但这符合"[AIAA4435_实验设计.md]"
+     * 里 H3 的要求（不增加认知负荷）。
+     *
+     * ## 反馈的是什么
+     *
+     * 反馈的是**当前画面的四个维度得分**，不是"整体好不好看"。
+     * 所以系统学到的是"这个人更在意哪一维度"，
+     * 而不是"这个人喜欢什么风格"——后者需要图像内容，我们没有也不该有。
+     */
+    private fun onTeachPreference(liked: Boolean) {
+        val s = salient
+        val sc = score
+        if (s == null || sc == null) {
+            Toast.makeText(this, "先对准一个主体再评价", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // 移动中分数不可信，此时的教学样本会污染模型
+        if (!motionDetector.settled) {
+            Toast.makeText(this, "画面还在动，停稳再评价", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val before = CompositionScorer.currentWeights().copyOf()
+        prefLearner.feedback(floatArrayOf(sc.thirds, sc.size, sc.boundary, sc.level), liked)
+
+        // 样本数跨过门槛时，教学才真正开始生效
+        val wasReady = CompositionScorer.personalized
+        prefLearner.feedback(floatArrayOf(sc.thirds, sc.size, sc.boundary, sc.level), liked)
+        CompositionScorer.setPersonalWeights(prefLearner.weights)
+        val becameReady = !wasReady && prefLearner.ready
+        prefStore.save(prefLearner)
+
+        renderPrefStatus()
+
+        if (becameReady) {
+            // 权重变了 → 立刻按新权重重算当前分数，让用户看到"它变了"
+            val newScore = CompositionScorer.score(
+                s,
+                frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg,
+                frameAnalyzer.horizonConfidence > 0.2f
+            )
+            score = newScore
+            renderScoreBar(s, newScore, moving = false)
+
+            val msg = describeShift(before)
+            Toast.makeText(
+                this,
+                "开始按你的偏好打分：$msg",
+                Toast.LENGTH_LONG
+            ).show()
+        } else if (prefLearner.ready) {
+            val newScore = CompositionScorer.score(
+                s,
+                frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg,
+                frameAnalyzer.horizonConfidence > 0.2f
+            )
+            score = newScore
+            renderScoreBar(s, newScore, moving = false)
+            Toast.makeText(this, "记住了（${prefLearner.samples} 条）", Toast.LENGTH_SHORT).show()
+        } else {
+            val left = PreferenceLearner.MIN_SAMPLES - prefLearner.samples
+            Toast.makeText(
+                this,
+                "记住了，再教它 $left 次就开始个性化",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
-    private fun applyFlashUi() {
-        when (flashMode) {
-            ImageCapture.FLASH_MODE_ON -> {
-                binding.btnFlash.setImageResource(R.drawable.ic_flash)
-                binding.flashLabel.text = "开"
-            }
-            ImageCapture.FLASH_MODE_OFF -> {
-                binding.btnFlash.setImageResource(R.drawable.ic_flash_off)
-                binding.flashLabel.text = "关"
+    /** 把权重变化翻译成一句人话 */
+    private fun describeShift(before: FloatArray): String {
+        val now = CompositionScorer.currentWeights()
+        val dims = PreferenceLearner.Dim.entries
+        var bestI = 0
+        var bestDelta = -1f
+        for (i in dims.indices) {
+            val d = now[i] - before[i]
+            if (d > bestDelta) { bestDelta = d; bestI = i }
+        }
+        val more = if (bestDelta > 0.01f) "更看重「${dims[bestI].label}」" else "偏好已更新"
+
+        var leastI = 0
+        var leastDelta = Float.MAX_VALUE
+        for (i in dims.indices) {
+            val d = now[i] - before[i]
+            if (d < leastDelta) { leastDelta = d; leastI = i }
+        }
+        val less = if (leastDelta < -0.01f) "、少看「${dims[leastI].label}」" else ""
+        return more + less
+    }
+
+    /** 设置面板里的学习状态文案 */
+    private fun renderPrefStatus() {
+        val n = prefLearner.samples
+        binding.prefStatus.text = when {
+            n == 0 -> "还没开始学习 · 点上方按钮告诉它你喜欢什么"
+            !prefLearner.ready -> {
+                val left = PreferenceLearner.MIN_SAMPLES - n
+                "已收集 $n 条 · 再教 $left 次开始个性化"
             }
             else -> {
-                binding.btnFlash.setImageResource(R.drawable.ic_flash)
-                binding.flashLabel.text = "自动"
+                val w = CompositionScorer.currentWeights()
+                val dims = PreferenceLearner.Dim.entries
+                var bestI = 0
+                for (i in dims.indices) if (w[i] > w[bestI]) bestI = i
+                "$n 条 · 最看重「${dims[bestI].label}」${(w[bestI] * 100).toInt()}%"
             }
+        }
+        binding.btnPrefReset.isEnabled = n > 0 || CompositionScorer.personalized
+    }
+
+    /** 网格和三分线共用一组线，任一开启就显示 */
+    private fun applyGridVisibility() {
+        binding.gridOverlay.showGrid = showGrid || showThirds
+    }
+
+    private fun setFlashMode(mode: Int) {
+        flashMode = mode
+        imageCapture?.flashMode = mode
+        updateFlashButtons()
+    }
+
+    private fun updateFlashButtons() {
+        styleToggle(binding.flashAuto, flashMode == ImageCapture.FLASH_MODE_AUTO)
+        styleToggle(binding.flashOn, flashMode == ImageCapture.FLASH_MODE_ON)
+        styleToggle(binding.flashOff, flashMode == ImageCapture.FLASH_MODE_OFF)
+    }
+
+    /** 开关按钮的选中/未选中样式 */
+    private fun styleToggle(btn: android.widget.Button, on: Boolean) {
+        btn.setBackgroundResource(
+            if (on) R.drawable.bg_toggle_on else R.drawable.bg_toggle_off
+        )
+        btn.setTextColor(if (on) Color.parseColor("#1A1A1A") else Color.WHITE)
+    }
+
+    /** 打开/关闭设置面板，带淡入动画 */
+    private fun setSettingsOpen(open: Boolean) {
+        val panel = binding.settingsPanel
+        if (open) {
+            panel.visibility = View.VISIBLE
+            panel.alpha = 0f
+            panel.animate().alpha(1f).setDuration(150).start()
+        } else {
+            panel.animate().alpha(0f).setDuration(120).withEndAction {
+                panel.visibility = View.GONE
+            }.start()
         }
     }
 
@@ -885,9 +1165,8 @@ class MainActivity : AppCompatActivity() {
         sensorLevel.onReading = null
         frameAnalyzer.onMetrics = null
         frameAnalyzer.frameTap = null
-        subjectDetector.onStreamSubjects = null
-        subjectDetector.onPickResult = null
-        subjectDetector.close()
+        subjectPipeline.onSalient = null
+        subjectPipeline.close()
         cameraExecutor.shutdown()
         analysisExecutor.shutdown()
     }

@@ -81,20 +81,26 @@ class LogActivity : AppCompatActivity() {
         // 先写到缓存目录，再用 FileProvider 分享
         val out = File(cacheDir, "camera-log-${System.currentTimeMillis()}.txt")
         runCatching { out.writeText(body) }
+        shareText(body, out, "相机运行日志")
+    }
 
-        val uri = androidx.core.content.FileProvider.getUriForFile(
-            this, "$packageName.fileprovider", out
-        )
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "相机运行日志")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
+    /** 通用分享：优先分享文件，失败则复制到剪贴板 */
+    private fun shareText(body: String, out: File, subject: String) {
         runCatching {
-            startActivity(Intent.createChooser(intent, "分享日志"))
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                this, "$packageName.fileprovider", out
+            )
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "分享$subject"))
         }.onFailure {
-            Toast.makeText(this, "分享失败，请用「复制」", Toast.LENGTH_LONG).show()
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText(subject, body))
+            Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_LONG).show()
         }
     }
 }
