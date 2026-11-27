@@ -35,6 +35,7 @@ import com.aiaa4435.camera.detect.CandidateFrames
 import com.aiaa4435.camera.detect.CompositionScorer
 import com.aiaa4435.camera.detect.FrameAnalyzer
 import com.aiaa4435.camera.detect.FrameMetrics
+import com.aiaa4435.camera.detect.GyroTracker
 import com.aiaa4435.camera.detect.MotionDetector
 import com.aiaa4435.camera.detect.PreferenceLearner
 import com.aiaa4435.camera.detect.ScoreSmoother
@@ -292,8 +293,62 @@ class MainActivity : AppCompatActivity() {
 
     /* ==================== 帧分析 + 主体检测（P2/P3） ==================== */
 
+    /** 最近一帧的几何指标（用于拿真实分析尺寸做坐标映射） */
+    @Volatile
+    private var lastFrameMetrics: FrameMetrics? = null
+
+    // P5：陀螺仪跟踪（框钉在物体上，不抖）
+    private var gyroTracker: GyroTracker? = null
+    private var frameLoopRunning = false
+    private var arCapability: ArCoreCapability.Capability? = null
+
+    /**
+     * 每帧（约 60Hz）推进一次框的位置。
+     *
+     * ## 为什么需要这个循环
+     *
+     * 显著性检测大约 10~20Hz，而屏幕刷新 60Hz。
+     * 如果只在检测帧更新框，两帧之间框是**冻结**的，然后突然跳一下 —— 这就是抖。
+     *
+     * 现在每帧读陀螺仪积分、把框刚性平移过去：
+     * 手机转多少，框就反向补多少，**框在真实物体上钉住**。
+     *
+     * 用的是 `Choreographer`，和屏幕刷新同步，不会撕裂。
+     */
+    private fun startFrameLoop() {
+        if (frameLoopRunning) return
+        frameLoopRunning = true
+
+        val choreographer = android.view.Choreographer.getInstance()
+        val callback = object : android.view.Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!frameLoopRunning) return
+
+                val moved = subjectPipeline.tick()
+                if (moved != null) {
+                    binding.subjectOverlay.update(moved)
+                    salient = moved
+                }
+
+                choreographer.postFrameCallback(this)
+            }
+        }
+        choreographer.postFrameCallback(callback)
+        frameLoopCallback = callback
+    }
+
+    private var frameLoopCallback: android.view.Choreographer.FrameCallback? = null
+
+    private fun stopFrameLoop() {
+        frameLoopRunning = false
+        frameLoopCallback?.let { android.view.Choreographer.getInstance().removeFrameCallback(it) }
+        frameLoopCallback = null
+    }
+
     private fun setupAnalysis() {
         frameAnalyzer.onMetrics = { m ->
+            lastFrameMetrics = m
+            applyFrameAspect()          // 首帧拿到真实尺寸后就校准映射
             runOnUiThread { updateHud(m) }
         }
 
@@ -312,6 +367,16 @@ class MainActivity : AppCompatActivity() {
         frameAnalyzer.frameTap = { image, onDone ->
             subjectPipeline.submit(image, onDone)
         }
+
+        // 陀螺仪跟踪：让框在两次检测之间也按物理规律移动（这是"不抖"的关键）
+        gyroTracker = GyroTracker(this).also { it.start() }
+        subjectPipeline.gyro = gyroTracker
+        startFrameLoop()
+
+        // 查这台机器有没有做"测距仪级"跟踪的硬件基础（只查，不改行为）
+        val cap = ArCoreCapability.check(this)
+        arCapability = cap
+        AppLog.i("ArCore", cap.summary)
 
         binding.hud.setOnClickListener {
             hudVisible = !hudVisible
@@ -343,8 +408,14 @@ class MainActivity : AppCompatActivity() {
         val level = motionDetector.update(s?.cx, s?.cy)
         val moving = level == MotionDetector.MotionLevel.MOVING
 
-        // 2. 显著区框始终跟随（用户需要看到 AI 盯着哪）
-        binding.subjectOverlay.update(s)
+        // 2. 框的刷新交给帧循环（startFrameLoop → subjectPipeline.tick）。
+        //
+        //    这里**不再**直接 update(s)：s 已经是稳定器的输出（融合了陀螺仪预测），
+        //    但下一个 UI 帧 tick() 会立刻把它再推进一次，重复更新只会让画面闪。
+        //    只有当帧循环没跑起来（比如后台恢复的瞬间）时才在这里兜底更新。
+        if (!frameLoopRunning) {
+            binding.subjectOverlay.update(s)
+        }
 
         // 3. 只有停稳且到达刷新间隔，才算新分数
         if (motionDetector.shouldRefresh()) {
@@ -432,7 +503,9 @@ class MainActivity : AppCompatActivity() {
             val levelValid = m.horizonConfidence > 0.2f
             binding.gridOverlay.updateLevel(
                 m.horizonAngle - calibration.sensorOffsetDeg,
-                levelValid
+                levelValid,
+                // 传入真实高度：让线画在检测到的位置，而不是永远在画面正中
+                m.horizonYRatio
             )
         }
 
@@ -456,6 +529,35 @@ class MainActivity : AppCompatActivity() {
                 // 显著区域（诊断用）
                 append("显著区 ").append(if (salient != null) "有" else "无")
                 append("  ").append(lastDetectMs).append("ms\n")
+
+                // 陀螺仪跟踪：这是判断"框为什么不抖"的关键数据
+                val g = gyroTracker
+                if (g == null || !g.available) {
+                    append("陀螺仪 不可用（退回纯视觉滤波）\n")
+                } else {
+                    val shift = subjectPipeline.lastGyroShift
+                    append("陀螺仪 ").append(String.format(Locale.US, "%.1f°/s", g.lastAngularSpeed * 57.2958f))
+                    if (shift != null) {
+                        append(String.format(
+                            Locale.US, "  补偿 %.1f%%,%.1f%%",
+                            shift.first * 100f, shift.second * 100f
+                        ))
+                    } else if (subjectPipeline.stabilizer.tracking) {
+                        append("  补偿 无")
+                    }
+                    append('\n')
+                    val mode = when (subjectPipeline.lastMode) {
+                        com.aiaa4435.camera.detect.SubjectStabilizer.Mode.GYRO_ONLY -> "仅陀螺仪"
+                        com.aiaa4435.camera.detect.SubjectStabilizer.Mode.FUSED -> "陀螺仪+检测"
+                        com.aiaa4435.camera.detect.SubjectStabilizer.Mode.FALLBACK -> "纯视觉"
+                        else -> "未跟踪"
+                    }
+                    append("跟踪 ").append(mode)
+                    append(String.format(Locale.US, "  纠正 %.1f%%",
+                        subjectPipeline.stabilizer.lastCorrection * 100f))
+                    append('\n')
+                    arCapability?.let { append(it.summary).append('\n') }
+                }
 
                 // 运动检测：这是调手抖阈值的依据
                 val disp = motionDetector.lastDisplacement * 100f
@@ -788,10 +890,42 @@ class MainActivity : AppCompatActivity() {
                 setupZoomRange()
                 setupExposure()
                 binding.focusRing.clear()
+                applyFrameAspect()
             } catch (e: Exception) {
                 Toast.makeText(this, "打开相机失败：${e.message}", Toast.LENGTH_LONG).show()
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    /**
+     * 把分析流的真实宽高比告诉叠加层。
+     *
+     * ## 为什么必须做
+     *
+     * PreviewView 是 `fillCenter`：相机画面被等比放大填满整个 View，超出部分裁掉。
+     * 而 SubjectOverlay / GridOverlay 拿到的坐标是相对**完整分析帧**归一化的。
+     *
+     * 两者纵横比不同时（本机典型情况：4:3 帧 vs 约 9:20 的竖屏），
+     * 直接乘 View 宽高去画，框会横向拉伸并且越靠边偏移越大——
+     * 实拍表现就是"框和物体对不上，手机一转更明显"。
+     *
+     * 拿到真实宽高比后，[PreviewMapping] 能算出可见区域并做正确映射。
+     */
+    private fun applyFrameAspect() {
+        // 优先用分析帧的真实尺寸；拿不到就按 4:3 兜底
+        val m = lastFrameMetrics
+        val aspect = if (m != null && m.analysisW > 0 && m.analysisH > 0) {
+            // 注意：rotation 90/270 时画面是转过的，宽高要交换
+            if (m.rotation == 90 || m.rotation == 270) {
+                m.analysisH.toFloat() / m.analysisW.toFloat()
+            } else {
+                m.analysisW.toFloat() / m.analysisH.toFloat()
+            }
+        } else {
+            4f / 3f
+        }
+        binding.subjectOverlay.frameAspect = aspect
+        binding.gridOverlay.frameAspect = aspect
     }
 
     private fun setupZoomRange() {
@@ -1161,6 +1295,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopFrameLoop()
+        gyroTracker?.stop()
+        gyroTracker = null
         sensorLevel.stop()
         sensorLevel.onReading = null
         frameAnalyzer.onMetrics = null

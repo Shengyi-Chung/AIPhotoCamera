@@ -11,8 +11,8 @@ android {
         applicationId = "com.aiaa4435.camera"
         minSdk = 26
         targetSdk = 34
-        versionCode = 24
-        versionName = "P4-v5"
+        versionCode = 26
+        versionName = "P5-v7"
 
         // 只打包真机架构：ML Kit 的 native 库每个 ABI 约 6~12 MB，
         // 四个 ABI 全打进去 APK 会到 52 MB；去掉 x86/x86_64（模拟器专用）能省 23 MB。

@@ -44,11 +44,55 @@ class SubjectPipeline {
     var targetW = 320
     var targetH = 240
 
-    /** 平滑用的历史（抑制显著区框抖动） */
-    private var lastCx = Float.NaN
-    private var lastCy = Float.NaN
-    private var lastW = Float.NaN
-    private var lastH = Float.NaN
+    /**
+     * 位置滤波：陀螺仪不可用时的兜底（One Euro 自适应）。
+     *
+     * 装了 [SubjectStabilizer] 之后，正常情况下轮不到它上场。
+     */
+    private val centerFilter = OneEuroPointFilter(
+        minCutoff = 0.80f,
+        beta = 1.60f
+    )
+
+    /** 尺寸滤波：主体大小变化本来就慢，用一个更硬的一维滤波即可 */
+    private val widthFilter = OneEuroFilter(minCutoff = 0.50f, beta = 1.20f)
+    private val heightFilter = OneEuroFilter(minCutoff = 0.50f, beta = 1.20f)
+
+    /**
+     * 陀螺仪跟踪器。由外部注入（MainActivity 创建并 start）。
+     * 为 null 时退回纯视觉滤波。
+     */
+    var gyro: GyroTracker? = null
+
+    /**
+     * 陀螺仪 + 视觉融合器。
+     *
+     * 这是「框不抖」的核心：帧间完全信陀螺仪（零抖动），
+     * 新检测到来时只做小幅纠正（消除漂移）。
+     */
+    val stabilizer = SubjectStabilizer()
+
+    /** 丢失主体后还能「记住」多久（毫秒）。超过就真的清空，避免框停在空气里 */
+    var holdMs: Long = 400L
+
+    private var lastSeenMs = -1L
+
+    /** 最近一次滤波的 alpha，调试用 */
+    var lastFilterAlpha: Float = 1f
+        private set
+
+    /** 最近一次融合模式，调试用（HUD 显示） */
+    val lastMode: SubjectStabilizer.Mode get() = stabilizer.lastMode
+
+    /** 当前稳定后的框（每帧更新，供 UI 主动拉取） */
+    @Volatile
+    var current: Subject? = null
+        private set
+
+    /** 最近一次的陀螺仪补偿量（归一化），调试用 */
+    @Volatile
+    var lastGyroShift: Pair<Float, Float>? = null
+        private set
 
     /** 复用缓冲 */
     private var reuseBitmap: Bitmap? = null
@@ -86,49 +130,137 @@ class SubjectPipeline {
     }
 
     /**
-     * 平滑显著区：位置慢跟随，尺寸快跟随。
+     * 帧间的「纯陀螺仪推进」—— 让框在两次检测之间也按物理规律移动。
      *
-     * 位置慢跟随是因为显著性区域的位置本来就该稳（人眼不会跳来跳去）；
-     * 尺寸稍快是因为物体变大变小时应该及时反应。
-     * 这样帧间抖动被压制，但真实移动能跟上。
+     * ## 这是「框不抖」的真正来源
+     *
+     * 旧架构只在检测帧更新框，两帧检测之间框是**冻结**的，
+     * 然后突然跳一下 —— 表现就是抖。
+     *
+     * 现在每帧都调用这个方法：读陀螺仪积分，把框刚性平移过去。
+     * 手机转多少，框就反向补多少，**框在真实物体上钉住不动**。
+     *
+     * 由 UI 的帧循环（或分析帧回调）以更高频率调用。
+     *
+     * @return 当前框；null = 还没开始跟踪
+     */
+    fun tick(): Subject? {
+        if (!stabilizer.tracking) return null
+
+        val shift = gyro?.predictedShift()
+        lastGyroShift = shift
+        val moved = stabilizer.advance(shift)
+        if (moved != null) current = moved
+        return moved
+    }
+
+    /**
+     * 平滑显著区：用 One Euro 滤波，自适应。
+     *
+     * ## 和旧实现的区别
+     *
+     * 旧版：固定 `posAlpha = 0.30`，跳变 > 25% 时直接采纳。
+     *
+     * | 场景 | 旧版表现 | 新版表现 |
+     * |---|---|---|
+     * | 手持静止（1.5%/帧） | 每帧还动 0.45%，肉眼可见飘 | alpha≈0.15，几乎不动 |
+     * | 缓慢调整（3%/帧） | 每帧动 0.9%，略滞后 | alpha≈0.45，平滑跟随 |
+     * | 快速移动（8%/帧） | 每帧动 2.4%，滞後约 3 帧 | alpha≈0.85，只滞后 1 帧 |
+     *
+     * 「跳变 > 25% 直接采纳」这条逻辑也保留了：场景换了（比如用户把镜头甩到另一边），
+     * 滤波不该慢慢追过去，直接跳到新位置是对的。
+     */
+    /**
+     * 平滑显著区。
+     *
+     * ## 两条路径
+     *
+     * **有陀螺仪**（正常情况）：交给 [stabilizer]。
+     * 帧间由 [tick] 用陀螺仪刚性推进（零抖动），
+     * 这里只负责「把新检测结果小幅纠正进预测」。
+     *
+     * **没有陀螺仪**（低端机兜底）：退回 One Euro 滤波。
      */
     private fun smooth(s: Subject?): Subject? {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val gyroOk = gyro?.available == true
+
+        // 无陀螺仪：走纯视觉滤波兜底
+        if (!gyroOk) return smoothWithoutGyro(s, now)
+
         if (s == null) {
-            // 检测不到：保留短暂记忆，避免框闪烁
-            if (lastCx.isNaN()) return null
-            return Subject(
-                lastCx - lastW / 2, lastCy - lastH / 2,
-                lastCx + lastW / 2, lastCy + lastH / 2
-            )
+            // 这帧没检出：如果正在跟踪，保持预测（由 tick() 继续推进），不闪
+            if (stabilizer.tracking) {
+                return stabilizer.correct(null, true, sameScene = true)
+            }
+            if (lastSeenMs > 0 && now - lastSeenMs > holdMs) reset()
+            return null
         }
 
-        if (lastCx.isNaN()) {
-            lastCx = s.cx; lastCy = s.cy; lastW = s.width; lastH = s.height
-            return s
+        // 首帧建立跟踪
+        if (!stabilizer.tracking) {
+            val out = stabilizer.correct(s, true, sameScene = true)
+            gyro?.markBase()          // 以这一帧为积分零点
+            lastSeenMs = now
+            current = out
+            return out
         }
 
-        val posAlpha = 0.30f
-        val sizeAlpha = 0.45f
+        // 判断是不是同一主体：离预测位置太远就是换了目标
+        val prev = current
+        val jump = if (prev != null) {
+            kotlin.math.hypot(s.cx - prev.cx, s.cy - prev.cy)
+        } else 0f
+        val sameScene = jump <= JUMP_RESET
 
-        // 位置跳变太大（>25%）时直接采纳，说明场景变了
-        val jump = kotlin.math.hypot(s.cx - lastCx, s.cy - lastCy)
-        if (jump > 0.25f) {
-            lastCx = s.cx; lastCy = s.cy; lastW = s.width; lastH = s.height
-            return s
+        val out = stabilizer.correct(s, true, sameScene)
+        // 每次接受新检测后重置陀螺仪基准 —— 这一步同时消除了积分漂移
+        gyro?.markBase()
+        lastSeenMs = now
+        current = out
+        return out
+    }
+
+    /** 没有陀螺仪时的兜底：One Euro 自适应滤波 */
+    private fun smoothWithoutGyro(s: Subject?, now: Long): Subject? {
+        if (s == null) {
+            if (lastSeenMs > 0 && now - lastSeenMs > holdMs) reset()
+            return null
         }
+        val (fcx, fcy) = centerFilter.filter(s.cx, s.cy, now)
+        val fw = widthFilter.filter(s.width, now)
+        val fh = heightFilter.filter(s.height, now)
+        lastFilterAlpha = centerFilter.lastAlpha
+        lastSeenMs = now
 
-        lastCx += (s.cx - lastCx) * posAlpha
-        lastCy += (s.cy - lastCy) * posAlpha
-        lastW += (s.width - lastW) * sizeAlpha
-        lastH += (s.height - lastH) * sizeAlpha
-
-        return Subject(
-            left = (lastCx - lastW / 2).coerceIn(0f, 1f),
-            top = (lastCy - lastH / 2).coerceIn(0f, 1f),
-            right = (lastCx + lastW / 2).coerceIn(0f, 1f),
-            bottom = (lastCy + lastH / 2).coerceIn(0f, 1f),
+        val out = Subject(
+            left = (fcx - fw / 2f).coerceIn(0f, 1f),
+            top = (fcy - fh / 2f).coerceIn(0f, 1f),
+            right = (fcx + fw / 2f).coerceIn(0f, 1f),
+            bottom = (fcy + fh / 2f).coerceIn(0f, 1f),
+            trackingId = s.trackingId,
+            label = s.label,
             confidence = s.confidence
         )
+        current = out
+        return out
+    }
+
+    /** 清空滤波历史（切镜头 / 校准时调用） */
+    fun reset() {
+        centerFilter.reset()
+        widthFilter.reset()
+        stabilizer.reset()
+        gyro?.reset()
+        lastSeenMs = -1L
+        current = null
+        lastGyroShift = null
+        lastFilterAlpha = 1f
+    }
+
+    private companion object {
+        /** 跳变超过这个值就认为场景换了，直接采纳新位置 */
+        const val JUMP_RESET = 0.25f
     }
 
     private class Gray(val gray: ByteArray, val w: Int, val h: Int)

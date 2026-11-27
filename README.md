@@ -119,10 +119,15 @@ AIPhotoCamera/
 │   │   ├── SensorLevel.kt             重力水平仪
 │   │   ├── LevelCalibration.kt        校准持久化
 │   │   ├── PreferenceStore.kt         **个性化权重持久化**（只存 7 个浮点数）
+│   │   ├── ArCoreCapability.kt        **ARCore 能力检测**（判断值不值得上 6DoF）
 │   │   ├── *Overlay.kt                显著区框 / 网格 / 校准靶心 / 对焦环
 │   │   └── detect/                    **纯逻辑层，全部有单测**
 │   │       ├── SaliencyDetector.kt    显著性检测（零依赖）
-│   │       ├── SubjectPipeline.kt     检测管线（降采样 → 显著性 → 平滑）
+│   │       ├── SubjectPipeline.kt     检测管线（降采样 → 显著性 → 稳定器融合）
+│   │       ├── GyroTracker.kt         **陀螺仪积分 → 帧间位移预测**
+│   │       ├── SubjectStabilizer.kt   **陀螺仪预测 + 视觉检测融合**
+│   │       ├── OneEuroFilter.kt       自适应滤波（无陀螺仪时的兜底）
+│   │       ├── PreviewMapping.kt      **帧坐标 → 视图坐标映射**（修复裁剪错位）
 │   │       ├── CompositionScorer.kt   四维构图评分
 │   │       ├── PreferenceLearner.kt   **P-Module 偏好学习**
 │   │       ├── MotionDetector.kt      三档运动判定 + 刷新限流
@@ -131,8 +136,8 @@ AIPhotoCamera/
 │   │       ├── CandidateFrames.kt     候选构图
 │   │       ├── Geometry.kt            几何检测（水平线/竖线/亮度）
 │   │       └── FrameAnalyzer.kt       帧分析器
-│   ├── app/src/test/                  **91 项 JVM 单测**（无需真机）
-│   └── README.md                      详细的版本迭代记录（1600+ 行）
+│   ├── app/src/test/                  **125 项 JVM 单测**（无需真机）
+│   └── README.md                      详细的版本迭代记录（1800+ 行）
 ├── docs/
 │   ├── P2v14_到_P4v5_迁移说明.md       **本次架构级返工的完整记录**
 │   ├── AIAA4435_实验设计.md            正式 HCI 实验设计
@@ -149,9 +154,11 @@ AIPhotoCamera/
 
 | 文件 | 版本 | 说明 |
 |---|---|---|
-| `releases/AI-Photo-camera-P4-v5.apk` | **最新** | 显著性 + 构图评分 + 个性化学习（6.3 MB） |
-| `releases/AI-Photo-camera-P3-v4.apk` | 存档 | 界面整理版（6.29 MB） |
-| `releases/AI-Photo-camera-P1-v3.apk` | 存档 | 基础相机（6.3 MB） |
+| `releases/AI-Photo-camera-P5-v7.apk` | **最新** | 陀螺仪跟踪 + 坐标映射修复（6.3 MB） |
+| `releases/AI-Photo-camera-P5-v6.apk` | 存档 | 坐标映射 + One Euro 滤波 |
+| `releases/AI-Photo-camera-P4-v5.apk` | 存档 | 显著性 + 构图评分 + 个性化学习 |
+| `releases/AI-Photo-camera-P3-v4.apk` | 存档 | 界面整理版 |
+| `releases/AI-Photo-camera-P1-v3.apk` | 存档 | 基础相机 |
 
 APK 未上架商店，需要允许「安装未知来源应用」。**仅支持 ARM 设备**（`arm64-v8a` / `armeabi-v7a`）。
 
@@ -166,7 +173,7 @@ cd android
 echo "sdk.dir=/path/to/android-sdk" > local.properties
 
 ./gradlew assembleDebug        # 产物：app/build/outputs/apk/debug/app-debug.apk
-./gradlew testDebugUnitTest    # 跑 91 项单测
+./gradlew testDebugUnitTest    # 跑 125 项单测
 ```
 
 ### 使用
@@ -176,6 +183,7 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
 3. 移动手机，看分数变化；停稳时分数才刷新，移动中显示 `—`
 4. 顶部齿轮 → 设置面板：网格 / 三分线 / 水平仪 / 闪光灯 / **个性化反馈**
 5. 想教它你的偏好：点「这个构图好」或「不太行」，满 8 条后它开始按你的偏好打分
+6. 点左下角 HUD 可开诊断面板，查看陀螺仪补偿量、跟踪模式、ARCore 支持情况
 
 ---
 
@@ -185,13 +193,14 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
 |---|---|
 | 相机 | CameraX 1.3.1（Preview / ImageCapture / ImageAnalysis） |
 | 感知 | **纯 Kotlin 显著性检测**（无模型、无第三方 CV 库） |
+| 抗抖 | **陀螺仪积分 + 融合滤波**（`Choreographer` 60Hz 帧循环推进） |
 | 学习 | 逻辑回归 + 在线梯度下降（手写，约 200 行） |
-| 传感器 | Android SensorManager（`TYPE_GRAVITY`） |
+| 传感器 | Android SensorManager（`TYPE_GRAVITY` / `TYPE_GYROSCOPE`） |
 | 语言 | Kotlin 1.9.22 |
 | 构建 | AGP 8.2.1，compileSdk 34 / minSdk 26 |
-| 测试 | JUnit4（**91 项**，纯 JVM，不依赖真机） |
+| 测试 | JUnit4（**125 项**，纯 JVM，不依赖真机） |
 
-**依赖里没有任何 ML 框架。** 整个感知 + 学习链路是纯算法实现。
+**依赖里没有任何 ML 框架。** 整个感知 + 抗抖 + 学习链路是纯算法实现。
 
 ---
 
@@ -205,6 +214,9 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
 | **个性化需要长期使用才有效** | 8 条反馈只是起点，单次实验里体现不出来 |
 | **只学「在意哪一维度」，不学「喜欢什么风格」** | 后者需要图像内容理解，我们没有也不假装有 |
 | **没有量化评测集** | 目前所有「参数调得好不好」的判断都来自真机肉眼看 |
+| **框的量化误差约 6%** | 32×32 网格单格 3.1%，外扩一格再加 3%，导致框偶尔偏开主体 |
+| **平移抖动压不住** | 陀螺仪只能补偿转动，走路上下颠需要 ARCore |
+| **没有实时调试通路** | 每轮验证都要手动传 APK 安装，反馈循环慢 |
 | **仅 Android** | iOS 需要 AVFoundation 另写 |
 
 ---
@@ -221,7 +233,9 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
 | P3-v1 | **从「指方向」改成「打分」** |
 | P3-v3 | 运动检测：只在停稳时刷新分数 |
 | P3-v4 | 界面整理：评分移到控制面板，画面不再被遮挡 |
-| **P4-v5** | **P-Module 个性化偏好学习** |
+| P4-v5 | **P-Module 个性化偏好学习** |
+| P5-v6 | 坐标映射修复 + One Euro 滤波 |
+| **P5-v7** | **陀螺仪跟踪**：帧间零延迟补抖，框不再是「走走停停」 |
 
 ---
 

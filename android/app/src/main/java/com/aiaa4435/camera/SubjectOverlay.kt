@@ -8,6 +8,7 @@ import android.graphics.RectF
 import android.util.AttributeSet
 import android.view.View
 import com.aiaa4435.camera.detect.CandidateFrames
+import com.aiaa4435.camera.detect.PreviewMapping
 import com.aiaa4435.camera.detect.Subject
 
 /**
@@ -72,6 +73,19 @@ class SubjectOverlay @JvmOverloads constructor(
     private var bestFrame: CandidateFrames.Candidate? = null
     private var showBest = false
 
+    /**
+     * 分析帧宽高比（宽/高）。
+     *
+     * PreviewView 用 FILL_CENTER 显示，会把 4:3 的帧裁成屏幕比例；
+     * 而我们的坐标是相对**完整帧**归一化的。不做映射，框就会横向拉伸偏移。
+     *
+     * 默认 4:3，由 MainActivity 按实际分析流设置。
+     */
+    var frameAspect: Float = 4f / 3f
+        set(value) {
+            if (value > 0f && field != value) { field = value; invalidate() }
+        }
+
     fun update(s: Subject?) {
         salient = s
         invalidate()
@@ -99,17 +113,27 @@ class SubjectOverlay @JvmOverloads constructor(
         super.onDraw(canvas)
         if (!show || width <= 0 || height <= 0) return
 
+        // 关键：把「帧坐标」映射到「视图坐标」。
+        // PreviewView 是 FILL_CENTER，帧被裁剪填满，直接用归一化坐标乘宽高会错位。
+        visible = PreviewMapping.computeVisible(width, height, frameAspect)
+
         drawSalient(canvas)
         drawBest(canvas)
     }
 
+    /** 当前可见区域（每帧重算，因为旋转/分屏会让大小变化） */
+    private var visible = PreviewMapping.Visible(0f, 0f, 1f, 1f)
+
     private fun drawSalient(canvas: Canvas) {
         val s = salient ?: return
-        rect.set(s.left * width, s.top * height, s.right * width, s.bottom * height)
+        val r = PreviewMapping.frameRectToView(s.left, s.top, s.right, s.bottom, visible)
+            ?: return   // 主体完全在裁剪区外，不画假框
+        rect.set(r.left * width, r.top * height, r.right * width, r.bottom * height)
         canvas.drawRect(rect, boxPaint)
 
-        val cx = s.cx * width
-        val cy = s.cy * height
+        val c = PreviewMapping.frameToView(s.cx, s.cy, visible)
+        val cx = c.first * width
+        val cy = c.second * height
         val arm = 10f * density
         canvas.drawLine(cx - arm, cy, cx + arm, cy, crossPaint)
         canvas.drawLine(cx, cy - arm, cx, cy + arm, crossPaint)
@@ -119,7 +143,9 @@ class SubjectOverlay @JvmOverloads constructor(
         if (!showBest) return
         val f = bestFrame ?: return
 
-        rect.set(f.left * width, f.top * height, f.right * width, f.bottom * height)
+        val cs = PreviewMapping.frameRectToView(f.left, f.top, f.right, f.bottom, visible)
+            ?: return
+        rect.set(cs.left * width, cs.top * height, cs.right * width, cs.bottom * height)
 
         val len = 24f * density
         canvas.drawLine(rect.left, rect.top, rect.left + len, rect.top, bestPaint)
