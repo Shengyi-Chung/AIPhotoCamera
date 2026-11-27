@@ -7,14 +7,15 @@ echo  推送到 GitHub
 echo ============================================
 echo.
 echo 仓库: https://github.com/Shengyi-Chung/AIPhotoCamera
-echo 待推送: 1 个提交
 echo.
 echo 本地提交:
-git log --oneline -2
+git log --oneline -3
+echo.
+echo 待推送数量:
+git rev-list --count origin/main..HEAD
 echo.
 echo --------------------------------------------
 echo  如果弹出登录窗口，请用 GitHub 账号登录
-echo  （或在 Credential Manager 中保存的凭据）
 echo --------------------------------------------
 echo.
 
