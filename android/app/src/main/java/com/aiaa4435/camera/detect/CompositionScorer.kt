@@ -111,6 +111,8 @@ object CompositionScorer {
         val level: Float,
         val advice: String
     ) {
+        fun features(): FloatArray = floatArrayOf(thirds, size, boundary, level)
+
         val grade: String
             get() = when {
                 total >= 85 -> "很好"
@@ -157,17 +159,17 @@ object CompositionScorer {
 
         // 找出最弱的一项，作为建议（不说"往哪挪"，只说"哪里不够好"）
         // 注意用当前权重：个性化后"最弱"的含义也跟着变
-        val weakest = minOf(
-            Triple(t, wThirds, "主体不在三分点上"),
-            Triple(s, wSize, sizeAdvice(salient)),
-            Triple(b, wBoundary, "主体太贴近边缘"),
-            Triple(l, wLevel, "画面不够水平")
-        ) { a, c -> (a.first * a.second).compareTo(c.first * c.second) }
+        val weakest = listOf(
+            (1f - t) * wThirds to "主体偏离中心或三分点",
+            (1f - s) * wSize to sizeAdvice(salient),
+            (1f - b) * wBoundary to "主体太贴近边缘",
+            (if (horizonValid) (1f - l) * wLevel else 0f) to "画面不够水平"
+        ).maxBy { it.first }
 
         return Score(
             total = total,
             thirds = t, size = s, boundary = b, level = l,
-            advice = if (total >= 85) "构图不错" else weakest.third
+            advice = if (total >= 85 || weakest.first <= 0f) "构图不错" else weakest.second
         )
     }
 
@@ -247,7 +249,7 @@ object CompositionScorer {
      * 这是我们的**独有优势**——普通构图 App 靠视觉检测地平线，
      * 我们有重力传感器，可以直接给出"到底歪了多少度"。
      */
-    private fun levelScore(angleDeg: Float, valid: Boolean): Float {
+    internal fun levelScore(angleDeg: Float, valid: Boolean): Float {
         if (!valid) return 0.7f   // 检测不到水平线时给中性分，不惩罚
         val a = abs(angleDeg)
         return when {
@@ -259,8 +261,8 @@ object CompositionScorer {
     }
 
     private fun sizeAdvice(s: Subject): String = when {
-        s.area < 0.08f -> "主体太小，可以靠近一点"
-        s.area > 0.65f -> "主体太满，留点空间"
+        s.area < 0.20f -> "主体偏小，可以靠近一点"
+        s.area > 0.50f -> "主体太满，留点空间"
         else -> "主体大小可以"
     }
 }

@@ -1,6 +1,5 @@
 package com.aiaa4435.camera.detect
 
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -45,68 +44,67 @@ object CandidateFrames {
      *
      * @param salient 当前显著区域，null = 没有明确主体
      * @param horizonAngle 当前水平线角度
+     * @param horizonValid 当前水平线是否可信
      */
-    fun generate(salient: Subject?, horizonAngle: Float = 0f): List<Candidate> {
+    fun generate(
+        salient: Subject?,
+        horizonAngle: Float = 0f,
+        horizonValid: Boolean = false
+    ): List<Candidate> {
         if (salient == null) return emptyList()
 
-        val list = ArrayList<Candidate>(4)
-
-        // ---- 候选 1：主体放到三分交点 ----
-        list.add(placeAt(salient, 1f / 3f, 1f / 3f, "三分法·左上"))
-        list.add(placeAt(salient, 2f / 3f, 1f / 3f, "三分法·右上"))
-
-        // ---- 候选 2：主体居中 ----
-        list.add(placeAt(salient, 0.5f, 0.5f, "居中"))
-
-        // ---- 候选 3：保持当前 ----
-        // 当前取景也算一个候选（SmartEye 里用户会看到"第一个推荐就是我自己拍的原图"）
-        val curScore = CompositionScorer.score(salient, horizonAngle, true)
-        list.add(
-            Candidate(
-                left = 0f, top = 0f, right = 1f, bottom = 1f,
-                name = "当前",
-                score = curScore.total
-            )
+        val current = Candidate(
+            left = 0f, top = 0f, right = 1f, bottom = 1f,
+            name = "当前",
+            score = CompositionScorer.score(salient, horizonAngle, horizonValid).total
         )
+        val alternatives = listOf(
+            placeAt(salient, 0.5f, 0.5f, "居中", horizonAngle, horizonValid),
+            placeAt(salient, 1f / 3f, 1f / 3f, "三分法·左上", horizonAngle, horizonValid),
+            placeAt(salient, 2f / 3f, 1f / 3f, "三分法·右上", horizonAngle, horizonValid),
+            placeAt(salient, 1f / 3f, 2f / 3f, "三分法·左下", horizonAngle, horizonValid),
+            placeAt(salient, 2f / 3f, 2f / 3f, "三分法·右下", horizonAngle, horizonValid)
+        )
+        val distinct = mutableListOf(current)
+        for (candidate in alternatives.sortedByDescending { it.score }) {
+            if (distinct.none { overlap(it, candidate) >= 0.95f }) distinct.add(candidate)
+        }
+        return distinct.sortedByDescending { it.score }.take(3)
+    }
 
-        // 去重 + 按分数排序
-        return list
-            .distinctBy { "${it.left.toInt()}_${it.top.toInt()}_${it.right.toInt()}_${it.bottom.toInt()}" }
-            .sortedByDescending { it.score }
-            .take(3)
+    private fun overlap(a: Candidate, b: Candidate): Float {
+        val intersection = (min(a.right, b.right) - max(a.left, b.left)).coerceAtLeast(0f) *
+            (min(a.bottom, b.bottom) - max(a.top, b.top)).coerceAtLeast(0f)
+        val union = (a.right - a.left) * (a.bottom - a.top) +
+            (b.right - b.left) * (b.bottom - b.top) - intersection
+        return intersection / union
     }
 
     /**
      * 计算"如果希望主体中心落在 (tx, ty)，取景框应该在哪"。
      *
-     * 取景框保持当前宽高比 1:1（简化），主体在框内的相对位置是 (tx, ty)。
+     * 取景框保持当前预览的实际宽高比，主体的目标位置是 (tx, ty)。
      * 框不能超出画面。
      */
-    private fun placeAt(s: Subject, tx: Float, ty: Float, name: String): Candidate {
-        // 框的大小：让主体占框的合适比例
-        // 主体宽 0.25 → 框宽约 0.6；主体宽 0.1 → 框宽约 0.45
-        val frameW = (s.width / 0.42f).coerceIn(0.40f, 1f)
-        val frameH = (s.height / 0.42f).coerceIn(0.40f, 1f)
+    private fun placeAt(
+        s: Subject, tx: Float, ty: Float, name: String, horizonAngle: Float, horizonValid: Boolean
+    ): Candidate {
+        val span = (maxOf(s.width, s.height) / 0.42f).coerceIn(0.40f, 1f)
 
         // 框左上角：让主体中心落在框内的 (tx, ty) 处
-        var left = s.cx - tx * frameW
-        var top = s.cy - ty * frameH
-
-        // 夹进画面
-        left = left.coerceIn(0f, max(0f, 1f - frameW))
-        top = top.coerceIn(0f, max(0f, 1f - frameH))
-
-        val right = min(1f, left + frameW)
-        val bottom = min(1f, top + frameH)
+        val left = (s.cx - tx * span).coerceIn(0f, 1f - span)
+        val top = (s.cy - ty * span).coerceIn(0f, 1f - span)
+        val right = (left + span).coerceAtMost(1f)
+        val bottom = (top + span).coerceAtMost(1f)
 
         // 按这个框重算得分：把主体映射到框内坐标再评
         val projected = Subject(
-            left = if (frameW > 0f) (s.left - left) / frameW else s.left,
-            top = if (frameH > 0f) (s.top - top) / frameH else s.top,
-            right = if (frameW > 0f) (s.right - left) / frameW else s.right,
-            bottom = if (frameH > 0f) (s.bottom - top) / frameH else s.bottom
+            left = (s.left - left) / span,
+            top = (s.top - top) / span,
+            right = (s.right - left) / span,
+            bottom = (s.bottom - top) / span
         )
-        val sc = CompositionScorer.score(projected)
+        val sc = CompositionScorer.score(projected, horizonAngle, horizonValid)
 
         return Candidate(left, top, right, bottom, name, sc.total)
     }

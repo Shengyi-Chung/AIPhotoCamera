@@ -1,5 +1,9 @@
 package com.aiaa4435.camera.detect
 
+import java.nio.ByteBuffer
+import kotlin.math.min
+import kotlin.math.roundToInt
+
 /**
  * 把「分析帧的归一化坐标」映射到「PreviewView 的屏幕坐标」。
  *
@@ -37,6 +41,62 @@ package com.aiaa4435.camera.detect
  * 真机上很难肉眼验证「偏了 3% 还是 5%」，但单测可以精确断言。
  */
 object PreviewMapping {
+
+    data class GraySize(val width: Int, val height: Int)
+
+    /** Samples the shared CameraX crop in display orientation, including front-preview mirroring. */
+    internal fun samplePlane(
+        plane: ByteBuffer,
+        rowStride: Int,
+        pixelStride: Int,
+        left: Int,
+        top: Int,
+        cropWidth: Int,
+        cropHeight: Int,
+        rotation: Int,
+        mirror: Boolean,
+        gray: ByteArray
+    ): GraySize {
+        require(rotation == 0 || rotation == 90 || rotation == 180 || rotation == 270)
+        require(cropWidth > 0 && cropHeight > 0)
+        val turned = rotation == 90 || rotation == 270
+        val width = if (turned) cropHeight else cropWidth
+        val height = if (turned) cropWidth else cropHeight
+        val scale = min(1.0, min(320.0 / maxOf(width, height), 240.0 / minOf(width, height)))
+        val outW = (width * scale).roundToInt().coerceAtLeast(1)
+        val outH = (height * scale).roundToInt().coerceAtLeast(1)
+        require(gray.size >= outW * outH)
+        val start = plane.position() + top * rowStride + left * pixelStride
+        val first = when (rotation) {
+            90 -> start + (cropHeight - 1) * rowStride
+            180 -> start + (cropHeight - 1) * rowStride + (cropWidth - 1) * pixelStride
+            270 -> start + (cropWidth - 1) * pixelStride
+            else -> start
+        }
+        val xStep = when (rotation) {
+            90 -> -rowStride
+            180 -> -pixelStride
+            270 -> rowStride
+            else -> pixelStride
+        }
+        val yStep = when (rotation) {
+            90 -> pixelStride
+            180 -> -rowStride
+            270 -> -pixelStride
+            else -> rowStride
+        }
+
+        var out = 0
+        for (y in 0 until outH) {
+            val row = first + ((2 * y + 1) * height / (2 * outH)) * yStep
+            for (x in 0 until outW) {
+                val u = ((2 * x + 1) * width / (2 * outW))
+                val sourceX = if (mirror) width - 1 - u else u
+                gray[out++] = plane.get(row + sourceX * xStep)
+            }
+        }
+        return GraySize(outW, outH)
+    }
 
     /**
      * 一个可见区域：在分析帧归一化坐标里的范围。

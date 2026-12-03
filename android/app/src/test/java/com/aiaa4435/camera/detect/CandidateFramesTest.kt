@@ -1,5 +1,6 @@
 package com.aiaa4435.camera.detect
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -12,6 +13,27 @@ import kotlin.math.abs
  * 用户移动手机让画面与之重合。
  */
 class CandidateFramesTest {
+
+    @Test
+    fun `different crop bounds stay distinct and preserve viewport aspect ratio`() {
+        val candidates = CandidateFrames.generate(Subject(0.4f, 0.4f, 0.6f, 0.6f))
+        assertEquals(3, candidates.size)
+        assertTrue(candidates.any { it.name == "居中" })
+        candidates.forEach {
+            assertEquals(it.right - it.left, it.bottom - it.top, 0.0001f)
+        }
+    }
+
+    @Test
+    fun `apply the same horizon change to every candidate`() {
+        val subject = Subject(0.4f, 0.4f, 0.6f, 0.6f)
+        val level = CandidateFrames.generate(subject, 0f, true)
+        val tilted = CandidateFrames.generate(subject, 12f, true)
+        assertEquals(level.map { it.name }, tilted.map { it.name })
+        level.zip(tilted).forEach { (a, b) ->
+            assertTrue(a.score - b.score in 14..16)
+        }
+    }
 
     private fun subject(cx: Float, cy: Float, w: Float = 0.20f, h: Float = 0.35f) =
         Subject(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)

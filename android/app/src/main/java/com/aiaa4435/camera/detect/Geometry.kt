@@ -9,7 +9,7 @@ package com.aiaa4435.camera.detect
 object Geometry {
 
     data class Horizon(
-        val angleDeg: Float,      // 倾斜角，正值=右高左低
+        val angleDeg: Float,      // 倾斜角，正值 = 画面中右低左高
         val confidence: Float,    // 0..1
         val lineY: Float,         // 画面中心处的高度（像素）
         val lineYRatio: Float,    // lineY / height
@@ -31,6 +31,8 @@ object Geometry {
     )
 
     private class Fit(val a: Float, val b: Float)
+
+    private fun ByteArray.lumaAt(index: Int): Int = this[index].toInt() and 0xff
 
     private fun weightedFit(px: FloatArray, py: FloatArray, pw: FloatArray, n: Int): Fit {
         var sw = 0f; var sx = 0f; var sy = 0f; var sxx = 0f; var sxy = 0f
@@ -77,8 +79,8 @@ object Geometry {
             var bestY = -1
             for (y in m until h - m) {
                 val i = y * w + x
-                val gy = kotlin.math.abs(gray[i - w] - gray[i + w])
-                val gx = (kotlin.math.abs(gray[i - 1] - gray[i + 1]) * 0.25f).toInt()
+                val gy = kotlin.math.abs(gray.lumaAt(i - w) - gray.lumaAt(i + w))
+                val gx = kotlin.math.abs(gray.lumaAt(i - 1) - gray.lumaAt(i + 1)) / 4
                 val g = gy - gx
                 if (g > bestG) { bestG = g; bestY = y }
             }
@@ -139,8 +141,8 @@ object Geometry {
             var bestX = -1
             for (x in m until w - m) {
                 val i = y * w + x
-                val gx = kotlin.math.abs(gray[i - 1] - gray[i + 1])
-                val gy = (kotlin.math.abs(gray[i - w] - gray[i + w]) * 0.25f).toInt()
+                val gx = kotlin.math.abs(gray.lumaAt(i - 1) - gray.lumaAt(i + 1))
+                val gy = kotlin.math.abs(gray.lumaAt(i - w) - gray.lumaAt(i + w)) / 4
                 val g = gx - gy
                 if (g > bestG) { bestG = g; bestX = x }
             }
@@ -149,7 +151,6 @@ object Geometry {
             }
         }
 
-        val coverage = n.toFloat() / h
         if (n < h * 0.30f) return empty
 
         var fit = weightedFit(px, py, pw, n)
@@ -183,17 +184,18 @@ object Geometry {
     }
 
     /** 明暗统计 */
-    fun measureBrightness(gray: ByteArray): Brightness {
+    fun measureBrightness(gray: ByteArray, sampleCount: Int = gray.size): Brightness {
+        if (sampleCount == 0) return Brightness(0f, 0f, 0f)
         var sum = 0L
         var dark = 0
         var bright = 0
-        for (b in gray) {
-            val v = b.toInt() and 0xFF
+        for (i in 0 until sampleCount) {
+            val v = gray.lumaAt(i)
             sum += v
             if (v < 40) dark++
             if (v > 245) bright++
         }
-        val n = gray.size.toFloat()
+        val n = sampleCount.toFloat()
         return Brightness(
             meanLuma = sum / n,
             darkRatio = dark / n,

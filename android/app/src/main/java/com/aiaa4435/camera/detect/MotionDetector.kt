@@ -158,6 +158,13 @@ class MotionDetector(
         lastRefreshAt = -1L
     }
 
+    /** A sensor-confirmed camera turn also requires a new settling period. */
+    fun markTurning(nowMs: Long) {
+        stableSince = nowMs
+        settled = false
+        lastLevel = MotionLevel.MOVING
+    }
+
     /** 停稳了多久（毫秒），用于调试显示 */
     fun stableDuration(nowMs: Long = android.os.SystemClock.elapsedRealtime()): Long =
         if (stableSince == 0L) 0L else nowMs - stableSince

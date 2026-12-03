@@ -11,11 +11,10 @@ android {
         applicationId = "com.aiaa4435.camera"
         minSdk = 26
         targetSdk = 34
-        versionCode = 26
-        versionName = "P5-v7"
+        versionCode = 38
+        versionName = "P6-v2-Lite-H1-Quality"
+        manifestPlaceholders["appLabel"] = "@string/app_name"
 
-        // 只打包真机架构：ML Kit 的 native 库每个 ABI 约 6~12 MB，
-        // 四个 ABI 全打进去 APK 会到 52 MB；去掉 x86/x86_64（模拟器专用）能省 23 MB。
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -25,6 +24,10 @@ android {
         debug {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("debug")
+            if (providers.gradleProperty("localPreview").isPresent) {
+                applicationIdSuffix = ".preview.p6liteh1quality"
+                manifestPlaceholders["appLabel"] = "AI 拍照助手 · 画质优先"
+            }
         }
         release {
             isMinifyEnabled = false
@@ -54,6 +57,7 @@ android {
         viewBinding = true
         buildConfig = true
     }
+
 }
 
 dependencies {
@@ -67,10 +71,7 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.camera:camera-video:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
-
-    // 注意：不引入物体检测模型（ML Kit object-detection / MediaPipe object detection）。
-    // 实拍验证过：COCO 80 类覆盖不了用户拍的日常物品（笔记本会被说成"书"或"电视"），
-    // 说错名称比不说更伤信任。改用显著性检测（纯算法，零依赖）。
+    implementation("androidx.exifinterface:exifinterface:1.3.2")
 
     testImplementation("junit:junit:4.13.2")
 }

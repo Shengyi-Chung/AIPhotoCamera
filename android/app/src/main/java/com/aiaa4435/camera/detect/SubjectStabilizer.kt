@@ -18,7 +18,7 @@ package com.aiaa4435.camera.detect
  * - **新检测到来时**：用检测结果**纠正**陀螺仪的漂移，但纠正要平滑
  *
  * ```
- * 每帧：  框 = 框_上帧 + 陀螺仪补偿
+ * 每帧：  框 = 框_检测帧基准 + 从检测帧累计的陀螺仪补偿
  * 新检测：框 = lerp(框_预测, 框_检测, correctionRate)
  * ```
  *
@@ -56,6 +56,7 @@ class SubjectStabilizer(
     private var cy = Float.NaN
     private var w = Float.NaN
     private var h = Float.NaN
+    private var reference: Subject? = null
 
     private var lastMs = -1L
 
@@ -83,6 +84,7 @@ class SubjectStabilizer(
 
     fun reset() {
         cx = Float.NaN; cy = Float.NaN; w = Float.NaN; h = Float.NaN
+        reference = null
         lastMs = -1L
         lastMode = Mode.NONE
         lastCorrection = 0f
@@ -93,21 +95,14 @@ class SubjectStabilizer(
      *
      * 这是"不抖"的关键 —— 即使这一帧没有新检测，框也会按物理规律移动。
      *
-     * @param shift (dx, dy) 归一化位移，来自 [GyroTracker.predictedShift]
+     * @param shift 相对于最近一次检测帧的累计归一化位移
      * @return 当前框；null = 还没开始跟踪
      */
     fun advance(shift: Pair<Float, Float>?): Subject? {
         if (!tracking) return null
-        val now = clock()
-
-        if (shift != null) {
-            cx = (cx + shift.first).coerceIn(0f, 1f)
-            cy = (cy + shift.second).coerceIn(0f, 1f)
-            lastMode = Mode.GYRO_ONLY
-        }
-        lastMs = now
-
-        return box()
+        if (shift == null) return box()
+        lastMode = Mode.GYRO_ONLY
+        return box(cx + shift.first, cy + shift.second)
     }
 
     /**
@@ -117,7 +112,12 @@ class SubjectStabilizer(
      * @param gyroAvailable 陀螺仪是否可用
      * @param sameScene 检测框是否和预测框属于同一物体（跳变检测）
      */
-    fun correct(detected: Subject?, gyroAvailable: Boolean, sameScene: Boolean): Subject? {
+    fun correct(
+        detected: Subject?,
+        gyroAvailable: Boolean,
+        sameScene: Boolean,
+        shiftToCapture: Pair<Float, Float>? = null
+    ): Subject? {
         val now = clock()
 
         if (detected == null) {
@@ -131,14 +131,18 @@ class SubjectStabilizer(
             cy = detected.cy
             w = detected.width
             h = detected.height
+            reference = detected
             lastMs = now
             lastMode = if (gyroAvailable) Mode.FUSED else Mode.FALLBACK
             lastCorrection = 0f
             return box()
         }
 
-        // 场景跳变（检测框离预测框很远）：直接采纳新的，不慢慢追
-        val jump = kotlin.math.hypot(detected.cx - cx, detected.cy - cy)
+        // Compare the previous prediction and the new detection at the same capture time.
+        val predictedX = cx + (shiftToCapture?.first ?: 0f)
+        val predictedY = cy + (shiftToCapture?.second ?: 0f)
+        val jump = kotlin.math.hypot(detected.cx - predictedX, detected.cy - predictedY)
+        reference = detected
         if (!sameScene || jump > JUMP_RESET) {
             cx = detected.cx
             cy = detected.cy
@@ -161,12 +165,12 @@ class SubjectStabilizer(
             (1f - kotlin.math.exp(-fallbackRate * dt)).coerceIn(0.05f, 0.95f)
         }
 
-        val ddx = detected.cx - cx
-        val ddy = detected.cy - cy
+        val ddx = detected.cx - predictedX
+        val ddy = detected.cy - predictedY
         lastCorrection = kotlin.math.hypot(ddx, ddy)
 
-        cx += ddx * rate
-        cy += ddy * rate
+        cx = predictedX + ddx * rate
+        cy = predictedY + ddy * rate
         // 尺寸变化本来就慢，用同样速率
         w += (detected.width - w) * rate
         h += (detected.height - h) * rate
@@ -175,11 +179,11 @@ class SubjectStabilizer(
         return box()
     }
 
-    private fun box(): Subject = Subject(
-        left = (cx - w / 2f).coerceIn(0f, 1f),
-        top = (cy - h / 2f).coerceIn(0f, 1f),
-        right = (cx + w / 2f).coerceIn(0f, 1f),
-        bottom = (cy + h / 2f).coerceIn(0f, 1f)
+    private fun box(x: Float = cx, y: Float = cy): Subject = reference!!.copy(
+        left = (x - w / 2f).coerceIn(0f, 1f),
+        top = (y - h / 2f).coerceIn(0f, 1f),
+        right = (x + w / 2f).coerceIn(0f, 1f),
+        bottom = (y + h / 2f).coerceIn(0f, 1f)
     )
 
     private companion object {

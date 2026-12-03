@@ -65,6 +65,7 @@ class SubjectOverlay @JvmOverloads constructor(
     }
 
     private val rect = RectF()
+    private val cropShade = Paint().apply { color = Color.argb(105, 0, 0, 0) }
 
     var show = true
         set(value) { field = value; invalidate() }
@@ -72,22 +73,18 @@ class SubjectOverlay @JvmOverloads constructor(
     private var salient: Subject? = null
     private var bestFrame: CandidateFrames.Candidate? = null
     private var showBest = false
-
-    /**
-     * 分析帧宽高比（宽/高）。
-     *
-     * PreviewView 用 FILL_CENTER 显示，会把 4:3 的帧裁成屏幕比例；
-     * 而我们的坐标是相对**完整帧**归一化的。不做映射，框就会横向拉伸偏移。
-     *
-     * 默认 4:3，由 MainActivity 按实际分析流设置。
-     */
-    var frameAspect: Float = 4f / 3f
-        set(value) {
-            if (value > 0f && field != value) { field = value; invalidate() }
-        }
+    private var framingCrop: PreviewMapping.Visible? = null
 
     fun update(s: Subject?) {
         salient = s
+        invalidate()
+    }
+
+    fun showLockPrediction(predicting: Boolean) {
+        val opacity = if (predicting) 95 else 190
+        if (boxPaint.alpha == opacity) return
+        boxPaint.alpha = opacity
+        crossPaint.alpha = opacity
         invalidate()
     }
 
@@ -102,10 +99,9 @@ class SubjectOverlay @JvmOverloads constructor(
         invalidate()
     }
 
-    fun clear() {
-        salient = null
-        bestFrame = null
-        showBest = false
+    fun showFramingCrop(crop: PreviewMapping.Visible?) {
+        if (framingCrop == crop) return
+        framingCrop = crop
         invalidate()
     }
 
@@ -113,16 +109,22 @@ class SubjectOverlay @JvmOverloads constructor(
         super.onDraw(canvas)
         if (!show || width <= 0 || height <= 0) return
 
-        // 关键：把「帧坐标」映射到「视图坐标」。
-        // PreviewView 是 FILL_CENTER，帧被裁剪填满，直接用归一化坐标乘宽高会错位。
-        visible = PreviewMapping.computeVisible(width, height, frameAspect)
-
+        framingCrop?.let { drawFramingCrop(canvas, it) }
         drawSalient(canvas)
         drawBest(canvas)
     }
 
-    /** 当前可见区域（每帧重算，因为旋转/分屏会让大小变化） */
-    private var visible = PreviewMapping.Visible(0f, 0f, 1f, 1f)
+    // 检测器输出已按共享 ViewPort 的可见画幅归一化。
+    private val visible = PreviewMapping.Visible(0f, 0f, 1f, 1f)
+
+    private fun drawFramingCrop(canvas: Canvas, crop: PreviewMapping.Visible) {
+        rect.set(crop.left * width, crop.top * height, crop.right * width, crop.bottom * height)
+        canvas.drawRect(0f, 0f, width.toFloat(), rect.top, cropShade)
+        canvas.drawRect(0f, rect.bottom, width.toFloat(), height.toFloat(), cropShade)
+        canvas.drawRect(0f, rect.top, rect.left, rect.bottom, cropShade)
+        canvas.drawRect(rect.right, rect.top, width.toFloat(), rect.bottom, cropShade)
+        canvas.drawRect(rect, bestPaint)
+    }
 
     private fun drawSalient(canvas: Canvas) {
         val s = salient ?: return

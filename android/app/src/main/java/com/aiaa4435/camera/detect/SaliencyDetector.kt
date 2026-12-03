@@ -97,12 +97,18 @@ object SaliencyDetector {
         for (i in 0 until w * h) {
             gray[i] = (r[i] * 299 + g[i] * 587 + b[i] * 114) / 1000
         }
+        return detectChannels(r, g, b, gray, w, h)
+    }
 
+    private fun detectChannels(
+        r: IntArray, g: IntArray, b: IntArray, gray: IntArray, w: Int, h: Int
+    ): Result {
         val bg = estimateBackground(r, g, b, w, h)
 
-        // 多尺度：每个尺度算一张图，逐位置取最大值
+        // 最细网格用于定位，所有尺度参与原始峰值的估计。
         var refW = 0
         var refH = 0
+        var refCell = 1
         var merged: FloatArray? = null
         // 归一化前的最大原始强度（判断"画面有没有真实对比"用这个）
         var rawPeak = 0f
@@ -151,11 +157,11 @@ object SaliencyDetector {
                 merged = map
                 refW = gw
                 refH = gh
+                refCell = cell
             }
         }
 
         val finalMap = merged ?: return Result(null, FloatArray(0), 0, 0, 0f)
-        val mapPeak = finalMap.maxOrNull() ?: 0f
 
         // ========== 防线 1：绝对显著性下限 ==========
         // 纯色 / 低对比画面里，噪声被归一化放大成"满值"，
@@ -165,7 +171,7 @@ object SaliencyDetector {
         }
 
         val thresh = otsuThreshold(finalMap)
-        val candidate = extractBox(finalMap, refW, refH, thresh)
+        val candidate = extractBox(finalMap, refW, refH, refCell, w, h, thresh)
             ?: return Result(null, finalMap, refW, refH, rawPeak)
 
         // ========== 防线 2：框内外对比度检验 ==========
@@ -181,7 +187,9 @@ object SaliencyDetector {
             return Result(null, finalMap, refW, refH, rawPeak)
         }
 
-        return Result(candidate, finalMap, refW, refH, rawPeak)
+        val refined = refineEdges(candidate, gray, w, h, refCell)
+        val contrastStrength = (diff / (255f * sqrt(3f))).coerceIn(0f, 1f)
+        return Result(refined.copy(confidence = contrastStrength), finalMap, refW, refH, rawPeak)
     }
 
     /** 一个区域的平均 RGB */
@@ -234,12 +242,8 @@ object SaliencyDetector {
         if (w < 8 || h < 8 || grayBytes.size < w * h) {
             return Result(null, FloatArray(0), 0, 0, 0f)
         }
-        val px = IntArray(w * h)
-        for (i in 0 until w * h) {
-            val v = grayBytes[i].toInt() and 0xFF
-            px[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
-        }
-        return detect(px, w, h)
+        val gray = IntArray(w * h) { grayBytes[it].toInt() and 0xFF }
+        return detectChannels(gray, gray, gray, gray, w, h)
     }
 
     private class Bg(val r: Float, val g: Float, val b: Float)
@@ -406,7 +410,9 @@ object SaliencyDetector {
      * 这样左右两个分离的物体会各自成为独立区域，我们只取种子所在的那个，
      * 另一个不会把框撑大。
      */
-    private fun extractBox(map: FloatArray, gw: Int, gh: Int, thresh: Float): Subject? {
+    private fun extractBox(
+        map: FloatArray, gw: Int, gh: Int, cell: Int, w: Int, h: Int, thresh: Float
+    ): Subject? {
         if (map.isEmpty()) return null
 
         // 1. 找种子：全局最大值
@@ -456,11 +462,11 @@ object SaliencyDetector {
 
         if (count == 0) return null
 
-        // 向四周各扩一格，避免边缘被削掉
-        val left = ((minX - 1f).coerceAtLeast(0f) / gw).coerceIn(0f, 1f)
-        val right = ((maxX + 1f).coerceAtMost(gw - 1f) / gw).coerceIn(0f, 1f)
-        val top = ((minY - 1f).coerceAtLeast(0f) / gh).coerceIn(0f, 1f)
-        val bottom = ((maxY + 1f).coerceAtMost(gh - 1f) / gh).coerceIn(0f, 1f)
+        // 网格索引映回实际像素，右/下边界是包含最后一格后的开区间。
+        val left = ((minX - 1) * cell).coerceAtLeast(0).toFloat() / w
+        val right = ((maxX + 2) * cell).coerceAtMost(w).toFloat() / w
+        val top = ((minY - 1) * cell).coerceAtLeast(0).toFloat() / h
+        val bottom = ((maxY + 2) * cell).coerceAtMost(h).toFloat() / h
 
         if (right <= left || bottom <= top) return null
 
@@ -470,10 +476,56 @@ object SaliencyDetector {
 
         return Subject(
             left = left, top = top, right = right, bottom = bottom,
-            trackingId = -1,
-            label = "显著区域",
-            confidence = seedVal.coerceIn(0f, 1f)
+            label = "显著区域"
         )
+    }
+
+    /** Refine each coarse side only when a consistent luma edge supports moving it. */
+    private fun refineEdges(s: Subject, gray: IntArray, width: Int, height: Int, cell: Int): Subject {
+        val left = kotlin.math.round(s.left * width).toInt()
+        val top = kotlin.math.round(s.top * height).toInt()
+        val right = kotlin.math.round(s.right * width).toInt()
+        val bottom = kotlin.math.round(s.bottom * height).toInt()
+        val insetY = (bottom - top) / 5
+        val insetX = (right - left) / 5
+        val radius = 2 * cell
+        val refined = s.copy(
+            left = edgeNear(gray, 1, width, width, left, top + insetY, bottom - insetY, radius).toFloat() / width,
+            right = edgeNear(gray, 1, width, width, right, top + insetY, bottom - insetY, radius).toFloat() / width,
+            top = edgeNear(gray, width, 1, height, top, left + insetX, right - insetX, radius).toFloat() / height,
+            bottom = edgeNear(gray, width, 1, height, bottom, left + insetX, right - insetX, radius).toFloat() / height
+        )
+        return if (refined.width > 0f && refined.height > 0f && refined.area >= 0.004f) refined else s
+    }
+
+    private fun edgeNear(
+        gray: IntArray, axisStride: Int, acrossStride: Int, axisSize: Int,
+        side: Int, spanStart: Int, spanEnd: Int, radius: Int
+    ): Int {
+        if (side == 0 || side == axisSize || spanEnd - spanStart < 4) return side
+        val length = spanEnd - spanStart
+        var best = side
+        var bestStrength = 0f
+        for (at in max(1, side - radius)..min(axisSize - 1, side + radius)) {
+            var sum = 0
+            var positive = 0
+            var negative = 0
+            for (across in spanStart until spanEnd) {
+                val i = across * acrossStride + at * axisStride
+                val delta = gray[i] - gray[i - axisStride]
+                sum += delta
+                if (delta >= 15) positive++
+                if (delta <= -15) negative++
+            }
+            val strength = abs(sum).toFloat() / length
+            if (max(positive, negative) * 10 < length * 6 || strength < 15f) continue
+            val rankedStrength = strength / (1f + abs(at - side) * 0.03f)
+            if (rankedStrength > bestStrength) {
+                best = at
+                bestStrength = rankedStrength
+            }
+        }
+        return best
     }
 
     private fun tryPush(

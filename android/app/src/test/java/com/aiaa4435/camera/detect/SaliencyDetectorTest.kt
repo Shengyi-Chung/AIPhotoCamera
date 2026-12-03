@@ -14,6 +14,31 @@ import kotlin.math.abs
  */
 class SaliencyDetectorTest {
 
+    @Test
+    fun `small high contrast rectangles resolve below grid pitch across the frame`() {
+        val width = 320
+        val height = 240
+        val patchWidth = 35
+        val patchHeight = 27
+        val errors = mutableListOf<Float>()
+        for (top in listOf(15, 45, 88, 132, 181, 200)) {
+            for (left in listOf(15, 45, 91, 133, 179, 224, 269)) {
+                val frame = ByteArray(width * height) { 40 }
+                for (y in top until top + patchHeight) {
+                    frame.fill(220.toByte(), y * width + left, y * width + left + patchWidth)
+                }
+                val subject = checkNotNull(SaliencyDetector.detect(frame, width, height).subject)
+                val expectedX = (left + patchWidth / 2f) / width
+                val expectedY = (top + patchHeight / 2f) / height
+                errors += kotlin.math.hypot(subject.cx - expectedX, subject.cy - expectedY)
+                assertTrue(subject.confidence in 0f..<1f)
+            }
+        }
+        errors.sort()
+        val p95 = errors[kotlin.math.ceil(errors.size * 0.95).toInt() - 1]
+        assertTrue("P95 center error = $p95", p95 < 0.015f)
+    }
+
     private val w = 320
     private val h = 240
 

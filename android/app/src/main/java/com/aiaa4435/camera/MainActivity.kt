@@ -5,13 +5,17 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.hardware.camera2.CameraCharacteristics
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Log
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -21,6 +25,8 @@ import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -28,19 +34,33 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ViewPort
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
+import androidx.core.view.doOnLayout
+import androidx.annotation.OptIn
 import com.aiaa4435.camera.databinding.ActivityMainBinding
+import com.aiaa4435.camera.detect.AnalyzedFrame
 import com.aiaa4435.camera.detect.CandidateFrames
 import com.aiaa4435.camera.detect.CompositionScorer
 import com.aiaa4435.camera.detect.FrameAnalyzer
 import com.aiaa4435.camera.detect.FrameMetrics
+import com.aiaa4435.camera.detect.FramingAdvisor
+import com.aiaa4435.camera.detect.FramingMotionGate
+import com.aiaa4435.camera.detect.FramingProposal
 import com.aiaa4435.camera.detect.GyroTracker
+import com.aiaa4435.camera.detect.LockPhase
+import com.aiaa4435.camera.detect.LockSeed
 import com.aiaa4435.camera.detect.MotionDetector
 import com.aiaa4435.camera.detect.PreferenceLearner
-import com.aiaa4435.camera.detect.ScoreSmoother
+import com.aiaa4435.camera.detect.ScoreBarFeedback
 import com.aiaa4435.camera.detect.Subject
+import com.aiaa4435.camera.detect.SubjectLock
 import com.aiaa4435.camera.detect.SubjectPipeline
+import com.aiaa4435.camera.detect.SubjectPoint
+import com.aiaa4435.camera.detect.SubjectSelection
+import com.aiaa4435.camera.detect.TappedSubjectDetector
 import com.aiaa4435.camera.detect.TierIndicator
 import com.aiaa4435.camera.log.AppLog
 import java.text.SimpleDateFormat
@@ -49,7 +69,9 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
+@OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
@@ -62,8 +84,14 @@ class MainActivity : AppCompatActivity() {
     private var imageCapture: ImageCapture? = null
     private var imageAnalysis: ImageAnalysis? = null
 
-    // P2-a：帧分析
-    private val frameAnalyzer = FrameAnalyzer()
+    private var frameAnalyzer: FrameAnalyzer? = null
+    private var cameraGeneration = 0
+    private var previewActive = false
+    private var cameraUsesRealtimeClock = false
+    private var lastDetection: AnalyzedFrame? = null
+    private var anchorCropX = 1f
+    private var anchorCropY = 1f
+    private var anchorZoom = 1f
     private var hudVisible = true
     private var perfVisible = false
 
@@ -71,20 +99,29 @@ class MainActivity : AppCompatActivity() {
     private val subjectPipeline = SubjectPipeline()
     /** 当前显著区域（AI 认为的视觉焦点） */
     private var salient: Subject? = null
-    /** 当前构图得分 */
-    private var score: CompositionScorer.Score? = null
+    private val scoreFeedback = ScoreBarFeedback()
+    private var lastScoreDisplay: ScoreBarFeedback.Display? = null
+    private var lastScoreInputAtMs = -1L
     /** 最近一次检测耗时 */
     private var lastDetectMs = 0L
     /** 检测错误信息 */
     private var lastSubjectError: String? = null
-    /** 分数平滑器：抑制分数快速跳动 */
-    private val scoreSmoother = ScoreSmoother()
     /** 运动检测：区分手抖 / 微调 / 真实移动，决定何时更新分数 */
     private val motionDetector = MotionDetector()
-    /** 档位 + 趋势指示器 */
-    private val tierIndicator = TierIndicator()
+    private val scoreMotionDetector = MotionDetector(movingThreshold = 0.055f, settleMs = 350L)
     /** 最佳构图当前是否显示 */
     private var bestFrameVisible = false
+    private val framingAdvisor = FramingAdvisor()
+    private val framingMotion = FramingMotionGate()
+    private var framingOpen = false
+    private var focusFraming = false
+    private var subjectSelection: SubjectSelection? = null
+    private var lockPhase: LockPhase? = null
+    private var bridgeUntilMs = -1L
+    private var lockTapStartedMs = -1L
+    private var selectionId = 0
+    private var captureInProgress = false
+    private val photoStore by lazy { FramedPhotoStore(contentResolver) }
 
     // P4：个性化偏好学习（P-Module）
     private val prefLearner = PreferenceLearner()
@@ -101,6 +138,7 @@ class MainActivity : AppCompatActivity() {
     private var lastRoll = 0f
     private var lastPitch = 0f
     private var sensorValid = false
+    private var lastSensorReadingAtMs = -1L
 
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var flashMode = ImageCapture.FLASH_MODE_AUTO
@@ -115,17 +153,24 @@ class MainActivity : AppCompatActivity() {
     private var minZoom = 1f
     private var maxZoom = 1f
     private var currentZoom = 1f
+    private var analysisZoom = 1f
 
     private lateinit var scaleDetector: ScaleGestureDetector
     private lateinit var gestureDetector: GestureDetector
 
-    private var lastSavedUri: Uri? = null
 
     private val cameraPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) startCamera()
         else Toast.makeText(this, "需要相机权限才能拍照", Toast.LENGTH_LONG).show()
+    }
+
+    private val legacyPhotoPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) takePhoto()
+        else Toast.makeText(this, "需要存储权限才能保存到相册", Toast.LENGTH_SHORT).show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -154,6 +199,10 @@ class MainActivity : AppCompatActivity() {
         setupZoomPresets()
         setupAnalysis()
         setupLevelSensor()
+        binding.previewView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val sizeChanged = right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop
+            if (sizeChanged && camera != null) startCamera()
+        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
@@ -181,6 +230,7 @@ class MainActivity : AppCompatActivity() {
             override fun onDown(e: MotionEvent): Boolean = true
 
             override fun onSingleTapUp(e: MotionEvent): Boolean {
+                if (framingOpen && focusFraming) selectFramingSubject(e.x, e.y)
                 tapToFocus(e.x, e.y)
                 return true
             }
@@ -296,40 +346,28 @@ class MainActivity : AppCompatActivity() {
     /** 最近一帧的几何指标（用于拿真实分析尺寸做坐标映射） */
     @Volatile
     private var lastFrameMetrics: FrameMetrics? = null
+    private var lastFrameMetricsAtMs = -1L
 
     // P5：陀螺仪跟踪（框钉在物体上，不抖）
     private var gyroTracker: GyroTracker? = null
     private var frameLoopRunning = false
     private var arCapability: ArCoreCapability.Capability? = null
 
-    /**
-     * 每帧（约 60Hz）推进一次框的位置。
-     *
-     * ## 为什么需要这个循环
-     *
-     * 显著性检测大约 10~20Hz，而屏幕刷新 60Hz。
-     * 如果只在检测帧更新框，两帧之间框是**冻结**的，然后突然跳一下 —— 这就是抖。
-     *
-     * 现在每帧读陀螺仪积分、把框刚性平移过去：
-     * 手机转多少，框就反向补多少，**框在真实物体上钉住**。
-     *
-     * 用的是 `Choreographer`，和屏幕刷新同步，不会撕裂。
-     */
     private fun startFrameLoop() {
         if (frameLoopRunning) return
         frameLoopRunning = true
-
         val choreographer = android.view.Choreographer.getInstance()
         val callback = object : android.view.Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
                 if (!frameLoopRunning) return
-
-                val moved = subjectPipeline.tick()
-                if (moved != null) {
-                    binding.subjectOverlay.update(moved)
-                    salient = moved
+                val now = SystemClock.elapsedRealtimeNanos()
+                val nowMs = now / 1_000_000
+                updateTrackedSubject(now)
+                if (framingOpen) renderFraming(nowMs)
+                if (lastScoreInputAtMs >= 0 && nowMs - lastScoreInputAtMs >= 420L && !scoreFeedback.interrupted) {
+                    scoreFeedback.interrupt(nowMs)
                 }
-
+                if (showScore && scoreFeedback.interrupted) renderScoreBar(nowMs)
                 choreographer.postFrameCallback(this)
             }
         }
@@ -346,34 +384,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupAnalysis() {
-        frameAnalyzer.onMetrics = { m ->
-            lastFrameMetrics = m
-            applyFrameAspect()          // 首帧拿到真实尺寸后就校准映射
-            runOnUiThread { updateHud(m) }
-        }
-
-        // 显著区域检测结果
-        subjectPipeline.onSalient = { s, ms ->
-            runOnUiThread { onSalientResult(s, ms) }
-        }
-        subjectPipeline.onError = { msg ->
-            runOnUiThread {
-                lastSubjectError = msg
-                AppLog.e("Saliency", "检测失败: $msg")
-            }
-        }
-
-        // 单条分析流：显著性检测先跑，几何检测用剩下的时间
-        frameAnalyzer.frameTap = { image, onDone ->
-            subjectPipeline.submit(image, onDone)
-        }
-
-        // 陀螺仪跟踪：让框在两次检测之间也按物理规律移动（这是"不抖"的关键）
-        gyroTracker = GyroTracker(this).also { it.start() }
-        subjectPipeline.gyro = gyroTracker
-        startFrameLoop()
-
-        // 查这台机器有没有做"测距仪级"跟踪的硬件基础（只查，不改行为）
+        gyroTracker = GyroTracker(this)
         val cap = ArCoreCapability.check(this)
         arCapability = cap
         AppLog.i("ArCore", cap.summary)
@@ -384,61 +395,231 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * 显著区域检测结果 → 更新画面和分数。
-     *
-     * ## 更新策略
-     *
-     * 不是每帧都刷新分数——那样数字每 50ms 跳一次，用户根本读不清。
-     * 而是：
-     *  1. [motionDetector] 判断用户是"手抖 / 微调 / 移动"
-     *  2. **只在停稳时**计算并更新分数
-     *  3. 移动中显示 `—` + "移动中…"
-     *
-     * 这样数字变化频率从 20Hz 降到"每次停稳 1 次"。
-     */
-    private fun onSalientResult(s: Subject?, ms: Long) {
-        salient = s
-        lastDetectMs = ms
+    private fun shiftFromAnchor(toNanos: Long): Pair<Float, Float>? {
+        val anchor = subjectPipeline.anchorNanos ?: return null
+        return gyroTracker?.shift(
+            anchor, toNanos, lensFacing == CameraSelector.LENS_FACING_FRONT,
+            anchorCropX, anchorCropY, anchorZoom
+        )
+    }
 
-        val hValid = frameAnalyzer.horizonConfidence > 0.2f
-        val hAngle = frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg
-
-        // 1. 更新运动状态（手抖 / 微调 / 移动）
-        val level = motionDetector.update(s?.cx, s?.cy)
-        val moving = level == MotionDetector.MotionLevel.MOVING
-
-        // 2. 框的刷新交给帧循环（startFrameLoop → subjectPipeline.tick）。
-        //
-        //    这里**不再**直接 update(s)：s 已经是稳定器的输出（融合了陀螺仪预测），
-        //    但下一个 UI 帧 tick() 会立刻把它再推进一次，重复更新只会让画面闪。
-        //    只有当帧循环没跑起来（比如后台恢复的瞬间）时才在这里兜底更新。
-        if (!frameLoopRunning) {
-            binding.subjectOverlay.update(s)
+    private fun updateTrackedSubject(nowNanos: Long) {
+        val nowMs = nowNanos / 1_000_000
+        if (lockPhase == LockPhase.BRIDGING && nowMs >= bridgeUntilMs && salient != null) {
+            subjectPipeline.reset()
         }
+        val subject = subjectPipeline.tick(nowMs, shiftFromAnchor(nowNanos))
+        if (subject == salient) return
+        salient = subject
+        binding.subjectOverlay.update(subject)
+        if (subject == null) binding.subjectOverlay.showBestFrame(null)
+    }
 
-        // 3. 只有停稳且到达刷新间隔，才算新分数
-        if (motionDetector.shouldRefresh()) {
-            val raw = CompositionScorer.score(s, hAngle, hValid)
-            val changed = scoreSmoother.push(raw.total)
-            score = raw
+    private fun clearCompositionFeedback() {
+        scoreFeedback.reset()
+        lastScoreInputAtMs = -1L
+        renderScoreBar()
+        binding.subjectOverlay.showBestFrame(null)
+    }
 
-            if (changed) {
-                tierIndicator.push(scoreSmoother.display)
-                renderScoreBar(s, raw, moving = false)
-            } else if (s == null) {
-                renderScoreBar(null, null, moving = false)
-            }
-        } else if (!motionDetector.settled) {
-            // 移动中：档位显示 —，进度条保持灰色
-            renderScoreBar(s, score, moving = true)
+    private fun resetTracking(keepSelection: Boolean = false) {
+        if (!keepSelection) updateSubjectSelection(null)
+        lockPhase = if (keepSelection) LockPhase.SEARCHING else null
+        bridgeUntilMs = -1L
+        binding.subjectOverlay.showLockPrediction(false)
+        lockTapStartedMs = -1L
+        framingAdvisor.reset()
+        framingMotion.reset()
+        subjectPipeline.reset()
+        motionDetector.reset()
+        scoreMotionDetector.reset()
+        salient = null
+        lastDetection = null
+        binding.subjectOverlay.update(null)
+        binding.subjectOverlay.showFramingCrop(null)
+        clearCompositionFeedback()
+    }
+
+    private val horizonAngle: Float get() = lastFrameMetrics?.horizonAngle ?: 0f
+    private val horizonValid: Boolean get() = (lastFrameMetrics?.horizonConfidence ?: 0f) > 0.2f
+    private val calibratedHorizon: Float get() = horizonAngle - calibration.sensorOffsetDeg
+
+    private fun onAnalyzedFrame(frame: AnalyzedFrame) {
+        val selection = subjectSelection
+        if (frame.selectionId != selection?.id) return
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val nowMs = nowNs / 1_000_000
+        lastScoreInputAtMs = nowMs
+        val timed = cameraUsesRealtimeClock && frame.captureNanos in 1..nowNs
+        val captureMs = if (timed) frame.captureNanos / 1_000_000 else nowMs
+        val fresh = nowMs - captureMs < 400
+        if (fresh && frame.metrics != null) {
+            lastFrameMetrics = frame.metrics
+            lastFrameMetricsAtMs = captureMs
         }
+        if (framingOpen && focusFraming && selection == null) {
+            scoreFeedback.interrupt(nowMs)
+            renderScoreBar(nowMs)
+            return
+        }
+        val detected = frame.subject.takeIf { fresh }
+        val receivedPhase = frame.lock?.phase
+        val phase = if (!fresh && receivedPhase == LockPhase.FOUND) {
+            if (salient == null && lockPhase == LockPhase.SEARCHING) LockPhase.SEARCHING else LockPhase.BRIDGING
+        } else {
+            receivedPhase
+        }
+        if (lockPhase != phase) {
+            lockPhase = phase
+            bridgeUntilMs = if (phase == LockPhase.BRIDGING) nowMs + SubjectLock.BridgeMs else -1L
+            binding.subjectOverlay.showLockPrediction(phase == LockPhase.BRIDGING)
+            if (selection != null) Log.i("PhotoTargetLock", "selection=${selection.id} phase=$phase")
+        }
+        if (lockTapStartedMs >= 0 && phase != null && phase != LockPhase.SEARCHING) {
+            Log.i("PhotoTargetLock", "selection=${selection?.id} first=$phase tap_to_result_ms=${nowMs - lockTapStartedMs}")
+            lockTapStartedMs = -1L
+        }
+        val aligned = timed && gyroTracker?.hasSampleAt(frame.captureNanos) == true
 
-        // 4. 最佳构图框跟随更新
-        if (bestFrameVisible) {
-            val best = CandidateFrames.generate(s, hAngle).firstOrNull()
+        lastDetectMs = frame.detectMs
+        lastDetection = frame.takeIf { detected != null }
+        val shift = if (aligned) shiftFromAnchor(frame.captureNanos) else null
+        if (selection != null && detected == null && phase != LockPhase.BRIDGING) {
+            subjectPipeline.reset()
+        } else {
+            subjectPipeline.accept(detected, nowMs, captureMs, frame.captureNanos, aligned, shift)
+        }
+        if (detected != null) {
+            anchorCropX = frame.cropFractionX
+            anchorCropY = frame.cropFractionY
+            anchorZoom = analysisZoom
+        }
+        updateTrackedSubject(nowNs)
+
+        val subject = salient
+        val readyToScore = detected != null && subject != null
+        if (detected != null && subject != null) {
+            motionDetector.update(detected.cx, detected.cy, nowMs)
+            scoreMotionDetector.update(subject.cx, subject.cy, nowMs)
+        } else {
+            motionDetector.reset()
+        }
+        val turning = movingForFraming(nowMs, readyToScore && motionDetector.lastDisplacement > 0.065f)
+        val angularSpeed = gyroTracker?.angularSpeedAt(nowNs) ?: 0f
+        if (angularSpeed >= 0.75f) scoreMotionDetector.markTurning(nowMs)
+
+        if (detected == null || subject == null) {
+            scoreFeedback.interrupt(nowMs)
+        } else if (!scoreMotionDetector.settled) {
+            scoreFeedback.interrupt(nowMs, moving = true)
+        } else {
+            val refresh = scoreMotionDetector.shouldRefresh(nowMs) || scoreFeedback.needsSample(nowMs)
+            val sample = if (refresh) CompositionScorer.score(subject, calibratedHorizon, horizonValid) else null
+            scoreFeedback.update(sample, nowMs)
+        }
+        if (detected == null || subject == null || turning || !motionDetector.settled) {
+            binding.subjectOverlay.showBestFrame(null)
+        } else if (bestFrameVisible) {
+            val best = CandidateFrames.generate(subject, calibratedHorizon, horizonValid)
+                .firstOrNull()?.takeUnless { it.name == "当前" }
             binding.subjectOverlay.showBestFrame(best)
         }
+        renderScoreBar(nowMs)
+        if (framingOpen && focusFraming && selection != null) {
+            framingAdvisor.observe(detected, captureMs, moving = turning)
+            renderFraming(nowMs)
+        }
+        if (fresh && frame.metrics != null) updateHud(frame.metrics)
+    }
+
+    private fun updateSubjectSelection(selection: SubjectSelection?) {
+        subjectSelection = selection
+        frameAnalyzer?.selection = selection
+    }
+
+    private fun selectFramingSubject(x: Float, y: Float) {
+        val view = binding.previewView
+        if (imageAnalysis == null || view.width <= 0 || view.height <= 0) return
+        val hint = SubjectPoint(
+            (x / view.width).coerceIn(0f, 1f), (y / view.height).coerceIn(0f, 1f)
+        )
+        val afterNanos = if (cameraUsesRealtimeClock) SystemClock.elapsedRealtimeNanos() else null
+        updateSubjectSelection(SubjectSelection(++selectionId, hint, afterNanos))
+        resetTracking(keepSelection = true)
+        lockTapStartedMs = SystemClock.elapsedRealtime()
+        renderFraming()
+    }
+
+    private fun setFramingOpen(open: Boolean) {
+        if (open && bestFrameVisible) toggleBestFrame()
+        framingOpen = open
+        binding.framingPanel.visibility = if (open) View.VISIBLE else View.GONE
+        binding.btnFraming.text = if (open) "收起方案" else "构图方案"
+        if (!open) {
+            frameAnalyzer?.requireSelection = false
+            if (subjectSelection != null) resetTracking()
+            binding.subjectOverlay.showFramingCrop(null)
+        } else {
+            chooseFraming(focus = false)
+        }
+    }
+
+    private fun chooseFraming(focus: Boolean) {
+        focusFraming = focus
+        frameAnalyzer?.requireSelection = framingOpen && focus
+        if (!focus) {
+            framingMotion.reset()
+            framingAdvisor.reset()
+        }
+        if (focus && imageAnalysis != null) {
+            if (subjectSelection == null) resetTracking()
+        }
+        styleToggle(binding.btnFramingContext, !focus)
+        styleToggle(binding.btnFramingSubject, focus)
+        binding.btnFramingContext.isSelected = !focus
+        binding.btnFramingSubject.isSelected = focus
+        renderFraming()
+    }
+
+    private fun movingForFraming(nowMs: Long, visualJump: Boolean = false): Boolean {
+        if (!framingOpen || !focusFraming || subjectSelection == null) return false
+        val angularSpeed = gyroTracker?.angularSpeedAt(SystemClock.elapsedRealtimeNanos()) ?: 0f
+        val moving = framingMotion.update(nowMs, angularSpeed, visualJump)
+        if (moving) framingAdvisor.reset()
+        return moving
+    }
+
+    private fun currentFraming(now: Long): FramingProposal? {
+        if (!framingOpen || !focusFraming || lockPhase != LockPhase.FOUND ||
+            lastDetection?.lock?.patch == null || movingForFraming(now)
+        ) {
+            return null
+        }
+        return framingAdvisor.ready(now)
+    }
+
+    private fun renderFraming(now: Long = SystemClock.elapsedRealtime()) {
+        if (!framingOpen) return
+        val proposal = currentFraming(now)
+        binding.subjectOverlay.showFramingCrop(proposal?.crop)
+        val advice = when {
+            !focusFraming -> "保留场景和留白 · 只存原片"
+            imageAnalysis == null -> "当前相机仅支持常规拍照 · 只存原片"
+            subjectSelection == null -> "点一下你想突出的主体"
+            proposal != null -> {
+                val before = (proposal.subject.area * 100).roundToInt()
+                val after = (proposal.subjectShare * 100).roundToInt()
+                "主体占比约 $before% → $after% · 原片和构图副本各一张"
+            }
+            lockPhase == LockPhase.SEARCHING -> "正在定位点选的主体…"
+            lockPhase == LockPhase.BRIDGING -> "正在找回主体 · 裁切提示已暂停"
+            lockPhase == LockPhase.LOST -> "主体离开或被遮挡 · 等它回来，或重新点选"
+            lastDetection == null || salient == null -> "暂未确认主体 · 可重新点选"
+            movingForFraming(now) -> "已锁定主体 · 停稳后查看裁切建议"
+            lastDetection?.subject?.let { FramingAdvisor.propose(it) } == null -> "已锁定主体 · 当前适合保留原片"
+            else -> "已锁定主体 · 正在确认裁切范围"
+        }
+        if (binding.framingAdvice.text != advice) binding.framingAdvice.text = advice
     }
 
     /**
@@ -446,55 +627,47 @@ class MainActivity : AppCompatActivity() {
      *
      * 评分放在控制面板里而不是画面上——画面区域应该全部留给取景。
      */
-    private fun renderScoreBar(
-        s: Subject?,
-        sc: CompositionScorer.Score?,
-        moving: Boolean
-    ) {
+    private fun renderScoreBar(nowMs: Long = SystemClock.elapsedRealtime()) {
         if (!showScore) {
             binding.scoreBar.visibility = View.GONE
+            lastScoreDisplay = null
             return
         }
+        val display = scoreFeedback.display(nowMs, measuredLevel(nowMs))
+        if (display == lastScoreDisplay) return
+        lastScoreDisplay = display
         binding.scoreBar.visibility = View.VISIBLE
 
-        // 档位文字
         val tierColor = when {
-            s == null || moving -> Color.parseColor("#66FFFFFF")
-            tierIndicator.tier == TierIndicator.Tier.EXCELLENT -> Color.parseColor("#3FD6C0")
-            tierIndicator.tier == TierIndicator.Tier.GOOD -> Color.parseColor("#96D26E")
+            display.state == ScoreBarFeedback.State.LEVEL_ONLY -> Color.parseColor("#A6F1E1")
+            display.state != ScoreBarFeedback.State.SCORED -> Color.parseColor("#B3FFFFFF")
+            display.tier == TierIndicator.Tier.EXCELLENT -> Color.parseColor("#3FD6C0")
+            display.tier == TierIndicator.Tier.GOOD -> Color.parseColor("#96D26E")
             else -> Color.parseColor("#FFC84C")
         }
 
-        binding.tierLabel.text = when {
-            s == null -> "—"
-            moving -> "—"
-            tierIndicator.tier != null -> tierIndicator.tier!!.label
-            else -> "—"
-        }
+        binding.tierLabel.text =
+            if (display.state == ScoreBarFeedback.State.LEVEL_ONLY) "水平" else display.tier?.label ?: "—"
         binding.tierLabel.setTextColor(tierColor)
 
-        // 趋势
-        val showTrend = !moving && s != null && tierIndicator.isTrendVisible()
-        binding.trendLabel.text = if (showTrend) tierIndicator.trendSymbol() else ""
-
-        // 四条进度条
-        val values = if (s == null || moving || sc == null) {
-            floatArrayOf(0f, 0f, 0f, 0f)
-        } else {
-            floatArrayOf(sc.thirds, sc.size, sc.boundary, sc.level)
-        }
+        binding.trendLabel.text = display.trend
         val bars = listOf(binding.barThirds, binding.barSize, binding.barBoundary, binding.barLevel)
-        for (i in bars.indices) {
-            bars[i].progress = (values[i] * 100).toInt()
+        bars.forEachIndexed { index, bar ->
+            bar.progress = display.bars[index]
+            bar.alpha = if (display.state == ScoreBarFeedback.State.HOLDING) 0.72f else 1f
         }
+        binding.scoreAdvice.text = display.message
+    }
 
-        // 建议文字
-        binding.scoreAdvice.text = when {
-            s == null -> "对准物体"
-            moving -> "移动中…"
-            sc != null -> sc.advice
-            else -> ""
+    private fun measuredLevel(nowMs: Long): Int? {
+        val angle = when {
+            horizonValid && lastFrameMetricsAtMs >= 0 && nowMs - lastFrameMetricsAtMs in 0..520L ->
+                calibratedHorizon
+            sensorValid && lastSensorReadingAtMs >= 0 && nowMs - lastSensorReadingAtMs in 0..520L &&
+                kotlin.math.abs(lastPitch) < 65f -> lastRoll - calibration.zeroRoll
+            else -> return null
         }
+        return (CompositionScorer.levelScore(angle, valid = true) * 100f).roundToInt()
     }
 
     private fun updateHud(m: FrameMetrics) {
@@ -542,7 +715,7 @@ class MainActivity : AppCompatActivity() {
                             Locale.US, "  补偿 %.1f%%,%.1f%%",
                             shift.first * 100f, shift.second * 100f
                         ))
-                    } else if (subjectPipeline.stabilizer.tracking) {
+                    } else if (subjectPipeline.anchorNanos != null) {
                         append("  补偿 无")
                     }
                     append('\n')
@@ -554,7 +727,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     append("跟踪 ").append(mode)
                     append(String.format(Locale.US, "  纠正 %.1f%%",
-                        subjectPipeline.stabilizer.lastCorrection * 100f))
+                        subjectPipeline.lastCorrection * 100f))
                     append('\n')
                     arCapability?.let { append(it.summary).append('\n') }
                 }
@@ -578,7 +751,7 @@ class MainActivity : AppCompatActivity() {
                     motionDetector.movingThreshold * 100f
                 ))
 
-                score?.let { append("分数 ").append(it.total).append('\n') }
+                scoreFeedback.lastDisplayedTotal?.let { append("分数 ").append(it).append('\n') }
                 if (lastSubjectError != null) append("错误: ").append(lastSubjectError).append('\n')
 
                 // 相机画面检测（受场景影响，仅供参考）
@@ -611,6 +784,8 @@ class MainActivity : AppCompatActivity() {
                 lastRoll = r.roll
                 lastPitch = r.pitch
                 sensorValid = r.valid
+                lastSensorReadingAtMs = SystemClock.elapsedRealtime()
+                if (showScore && imageAnalysis == null) renderScoreBar(lastSensorReadingAtMs)
                 if (calibrating) refreshCalibrationTilt()
             }
         }
@@ -624,6 +799,9 @@ class MainActivity : AppCompatActivity() {
 
         // 最佳构图：点一下显示推荐的取景框，再点一下隐藏
         binding.btnBest.setOnClickListener { toggleBestFrame() }
+        binding.btnFraming.setOnClickListener { setFramingOpen(!framingOpen) }
+        binding.btnFramingContext.setOnClickListener { chooseFraming(focus = false) }
+        binding.btnFramingSubject.setOnClickListener { chooseFraming(focus = true) }
 
         // 日志查看器：明确的按钮入口（长按 HUD 也保留）
         binding.btnOpenLog.setOnClickListener {
@@ -644,6 +822,7 @@ class MainActivity : AppCompatActivity() {
      * 做成按需按钮：用户自己探索，需要建议时才点一下。
      */
     private fun toggleBestFrame() {
+        if (framingOpen) setFramingOpen(false)
         bestFrameVisible = !bestFrameVisible
 
         if (!bestFrameVisible) {
@@ -654,15 +833,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         val s = salient
-        if (s == null) {
-            Toast.makeText(this, "先对准一个物体", Toast.LENGTH_SHORT).show()
+        if (s == null || lastDetection == null || !motionDetector.settled) {
+            Toast.makeText(this, "对准主体并停稳后再查看建议", Toast.LENGTH_SHORT).show()
             bestFrameVisible = false
             return
         }
 
-        val hAngle = frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg
-        val best = CandidateFrames.generate(s, hAngle).firstOrNull()
-        if (best == null) {
+        val best = CandidateFrames.generate(s, calibratedHorizon, horizonValid).firstOrNull()
+        if (best == null || best.name == "当前") {
             Toast.makeText(this, "暂时没有更好的构图建议", Toast.LENGTH_SHORT).show()
             bestFrameVisible = false
             return
@@ -693,8 +871,8 @@ class MainActivity : AppCompatActivity() {
             else -> String.format(
                 Locale.US,
                 "画面线 %s° · 竖线 %s° · 还差 %s°",
-                signed1(frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg),
-                signed1(frameAnalyzer.verticalAngle),
+                signed1(calibratedHorizon),
+                signed1(lastFrameMetrics?.verticalAngle ?: 0f),
                 signed1(rollErr)
             )
         }
@@ -707,9 +885,11 @@ class MainActivity : AppCompatActivity() {
      *  - 水平仪实时显示还差多少度
      */
     private fun enterCalibration() {
+        if (framingOpen) setFramingOpen(false)
+        binding.btnFraming.visibility = View.GONE
         calibrating = true
-        calibEntryHorizon = frameAnalyzer.horizonAngle
-        calibEntryValid = frameAnalyzer.horizonConfidence > 0.2f
+        calibEntryHorizon = horizonAngle
+        calibEntryValid = horizonValid
 
         // 进入校准时先把零位清掉，否则显示的是"已经减过旧零位"的数，用户会绕晕
         binding.calibrationOverlay.show = true
@@ -740,8 +920,11 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "没有传感器读数，无法校准", Toast.LENGTH_SHORT).show()
             return
         }
-        val currentHorizon = if (frameAnalyzer.horizonConfidence > 0.2f)
-            frameAnalyzer.horizonAngle else calibEntryHorizon
+        val currentHorizon = when {
+            horizonValid -> horizonAngle
+            calibEntryValid -> calibEntryHorizon
+            else -> calibration.sensorOffsetDeg
+        }
 
         calibration.save(
             zeroRoll = lastRoll,
@@ -765,13 +948,15 @@ class MainActivity : AppCompatActivity() {
         calibrating = false
         binding.calibrationOverlay.show = false
         binding.subjectOverlay.show = true
+        binding.btnFraming.visibility = View.VISIBLE
         binding.calibHint.visibility = View.GONE
         binding.btnCalibrate.visibility = View.VISIBLE
         binding.btnCalibDone.visibility = View.GONE
         binding.btnCalibCancel.visibility = View.GONE
         binding.hud.visibility = if (hudVisible) View.VISIBLE else View.GONE
         // 取消时不动已存数据，只是回到普通拍摄
-        frameAnalyzer.resetSmoothing()
+        lastFrameMetrics = null
+        frameAnalyzer?.let { analyzer -> analysisExecutor.execute { analyzer.resetSmoothing() } }
         updateCalibrateButton()
     }
 
@@ -795,143 +980,157 @@ class MainActivity : AppCompatActivity() {
      * 现在改成：先试高分辨率，失败就退到低分辨率，再失败就只绑预览 + 拍照
      * （至少相机能用）。每次降级都记日志，方便排查。
      */
-    private fun tryBind(preview: Preview, capture: ImageCapture, selector: CameraSelector): Boolean {
-        val provider = cameraProvider ?: return false
-
-        // 第 1 档：640×480 分析流。
-        // 为什么不再用 1280×720：EfficientDet 的输入尺寸固定（Lite0 约 320×320），
-        // 喂更大的图只会让预处理变慢，框并不会更准。这是上一版的错误假设。
-        var ok = attemptBind(provider, selector, preview, capture, 640, 480)
-        if (ok) return true
-
-        // 第 2 档：320×240（更低，保证能跑）
-        AppLog.w("Camera", "640x480 绑定失败，降级到 320x240")
-        ok = attemptBind(provider, selector, preview, capture, 320, 240)
-        if (ok) return true
-
-        // 第 3 档：不绑分析流，至少能预览和拍照
-        AppLog.e("Camera", "分析流均绑定失败，改为只绑定预览+拍照")
-        return runCatching {
-            provider.unbindAll()
-            camera = provider.bindToLifecycle(this, selector, preview, capture)
-            true
-        }.getOrElse {
-            AppLog.e("Camera", "彻底绑定失败: ${it.message}")
-            false
-        }
-    }
-
-    private fun attemptBind(
+    private fun tryBind(
         provider: ProcessCameraProvider,
-        selector: CameraSelector,
         preview: Preview,
         capture: ImageCapture,
-        w: Int, h: Int
-    ): Boolean = runCatching {
-        provider.unbindAll()
-
-        val analysis = ImageAnalysis.Builder()
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-            .setResolutionSelector(
-                androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
-                    .setResolutionStrategy(
-                        androidx.camera.core.resolutionselector.ResolutionStrategy(
-                            android.util.Size(w, h),
-                            androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                        )
+        selector: CameraSelector,
+        viewPort: ViewPort?,
+        generation: Int
+    ): Camera? {
+        if (viewPort != null) {
+            val quickDetector = TappedSubjectDetector()
+            val analyzer = FrameAnalyzer(
+                mirror = lensFacing == CameraSelector.LENS_FACING_FRONT,
+                subjectLock = SubjectLock { frame, point ->
+                    val start = SystemClock.elapsedRealtime()
+                    LockSeed.select(frame, point, quickDetector).also {
+                        if (it != null) Log.i("PhotoTargetLock", "source=QUICK_LOCK elapsed_ms=${SystemClock.elapsedRealtime() - start}")
+                    }
+                },
+                onError = { error ->
+                    runOnUiThread {
+                        if (generation == cameraGeneration) {
+                            lastSubjectError = error.message ?: error.javaClass.simpleName
+                            AppLog.e("Analysis", "分析失败: $lastSubjectError")
+                        }
+                    }
+                },
+                onFrame = { frame ->
+                    runOnUiThread {
+                        if (generation == cameraGeneration && previewActive) onAnalyzedFrame(frame)
+                    }
+                }
+            ).also { it.requireSelection = framingOpen && focusFraming }
+            for (size in listOf(android.util.Size(640, 480), android.util.Size(320, 240))) {
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                    .setResolutionSelector(
+                        androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                            .setResolutionStrategy(
+                                androidx.camera.core.resolutionselector.ResolutionStrategy(
+                                    size,
+                                    androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                )
+                            )
+                            .build()
                     )
                     .build()
-            )
-            .build()
-            .also { it.setAnalyzer(analysisExecutor, frameAnalyzer) }
+                val bound = runCatching {
+                    val group = UseCaseGroup.Builder()
+                        .setViewPort(viewPort)
+                        .addUseCase(preview)
+                        .addUseCase(capture)
+                        .addUseCase(analysis)
+                        .build()
+                    provider.bindToLifecycle(this, selector, group)
+                }.onFailure {
+                    provider.unbindAll()
+                    AppLog.w("Camera", "分析流 $size 绑定失败: " + it.message)
+                }.getOrNull()
+                if (bound != null) {
+                    cameraUsesRealtimeClock = Camera2CameraInfo.from(bound.cameraInfo)
+                        .getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                        CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+                    frameAnalyzer = analyzer
+                    imageAnalysis = analysis
+                    analysis.setAnalyzer(analysisExecutor, analyzer)
+                    AppLog.i("Camera", "绑定成功，分析流请求 $size")
+                    return bound
+                }
+            }
+        }
 
-        camera = provider.bindToLifecycle(this, selector, preview, capture, analysis)
-        imageAnalysis = analysis
-        AppLog.i("Camera", "绑定成功 ${w}x${h}")
-        true
-    }.getOrElse {
-        AppLog.w("Camera", "${w}x${h} 绑定失败: ${it.message}")
-        false
+        AppLog.w("Camera", "改为只绑定预览和拍照")
+        return runCatching {
+            if (viewPort == null) {
+                provider.bindToLifecycle(this, selector, preview, capture)
+            } else {
+                val group = UseCaseGroup.Builder()
+                    .setViewPort(viewPort)
+                    .addUseCase(preview)
+                    .addUseCase(capture)
+                    .build()
+                provider.bindToLifecycle(this, selector, group)
+            }
+        }.onFailure { AppLog.e("Camera", "相机绑定失败: " + it.message) }.getOrNull()
     }
 
     private fun startCamera() {
-        val future = ProcessCameraProvider.getInstance(this)
-        future.addListener({
-            try {
-                cameraProvider = future.get()
+        val generation = ++cameraGeneration
+        frameAnalyzer?.enabled = false
+        imageAnalysis?.clearAnalyzer()
+        frameAnalyzer = null
+        imageAnalysis = null
+        imageCapture = null
+        camera?.cameraInfo?.zoomState?.removeObservers(this)
+        camera = null
+        cameraUsesRealtimeClock = false
+        lastFrameMetrics = null
+        lastSubjectError = null
+        binding.gridOverlay.updateLevel(0f, false)
+        resetTracking()
+        binding.hud.text = "相机准备中…"
 
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(binding.previewView.surfaceProvider)
+        binding.previewView.doOnLayout {
+            if (generation != cameraGeneration || isDestroyed) return@doOnLayout
+            val future = ProcessCameraProvider.getInstance(this)
+            future.addListener({
+                if (generation != cameraGeneration || isDestroyed) return@addListener
+                try {
+                    val provider = future.get()
+                    cameraProvider = provider
+                    provider.unbindAll()
+
+                    val preview = Preview.Builder().build().also {
+                        it.setSurfaceProvider(binding.previewView.surfaceProvider)
+                    }
+                    val capture = ImageCapture.Builder()
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setFlashMode(flashMode)
+                        .build()
+                    val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+                    val bound = tryBind(provider, preview, capture, selector, binding.previewView.viewPort, generation)
+                    if (bound == null) {
+                        binding.hud.text = "相机启动失败"
+                        Toast.makeText(this, "相机启动失败，请重试或换一台设备", Toast.LENGTH_LONG).show()
+                        return@addListener
+                    }
+
+                    camera = bound
+                    imageCapture = capture
+                    binding.hud.text = if (imageAnalysis == null) "当前设备仅预览和拍照" else "正在分析画面…"
+                    setupZoomRange()
+                    setupExposure()
+                    binding.focusRing.clear()
+                } catch (e: Exception) {
+                    binding.hud.text = "相机启动失败"
+                    Toast.makeText(this, "打开相机失败：" + e.message, Toast.LENGTH_LONG).show()
                 }
-
-                val capture = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                    .setFlashMode(flashMode)
-                    .build()
-                imageCapture = capture
-
-                // 分析流的构建与绑定都在 tryBind 里完成（含降级逻辑），
-                // 这里只负责预览和拍照。
-
-                val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
-
-                // 绑定失败时自动降级重试，避免"相机完全打不开"
-                val bound = tryBind(preview, capture, selector)
-                if (!bound) {
-                    Toast.makeText(
-                        this,
-                        "相机启动失败，请重试或换一台设备",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@addListener
-                }
-
-                setupZoomRange()
-                setupExposure()
-                binding.focusRing.clear()
-                applyFrameAspect()
-            } catch (e: Exception) {
-                Toast.makeText(this, "打开相机失败：${e.message}", Toast.LENGTH_LONG).show()
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    /**
-     * 把分析流的真实宽高比告诉叠加层。
-     *
-     * ## 为什么必须做
-     *
-     * PreviewView 是 `fillCenter`：相机画面被等比放大填满整个 View，超出部分裁掉。
-     * 而 SubjectOverlay / GridOverlay 拿到的坐标是相对**完整分析帧**归一化的。
-     *
-     * 两者纵横比不同时（本机典型情况：4:3 帧 vs 约 9:20 的竖屏），
-     * 直接乘 View 宽高去画，框会横向拉伸并且越靠边偏移越大——
-     * 实拍表现就是"框和物体对不上，手机一转更明显"。
-     *
-     * 拿到真实宽高比后，[PreviewMapping] 能算出可见区域并做正确映射。
-     */
-    private fun applyFrameAspect() {
-        // 优先用分析帧的真实尺寸；拿不到就按 4:3 兜底
-        val m = lastFrameMetrics
-        val aspect = if (m != null && m.analysisW > 0 && m.analysisH > 0) {
-            // 注意：rotation 90/270 时画面是转过的，宽高要交换
-            if (m.rotation == 90 || m.rotation == 270) {
-                m.analysisH.toFloat() / m.analysisW.toFloat()
-            } else {
-                m.analysisW.toFloat() / m.analysisH.toFloat()
-            }
-        } else {
-            4f / 3f
+            }, ContextCompat.getMainExecutor(this))
         }
-        binding.subjectOverlay.frameAspect = aspect
-        binding.gridOverlay.frameAspect = aspect
     }
 
     private fun setupZoomRange() {
         val cam = camera ?: return
+        analysisZoom = cam.cameraInfo.zoomState.value?.zoomRatio ?: 1f
         cam.cameraInfo.zoomState.observe(this) { state ->
             if (state == null) return@observe
+            if (state.zoomRatio != analysisZoom) {
+                analysisZoom = state.zoomRatio
+                resetTracking()
+            }
             minZoom = state.minZoomRatio
             maxZoom = state.maxZoomRatio
             currentZoom = state.zoomRatio
@@ -984,9 +1183,6 @@ class MainActivity : AppCompatActivity() {
                 CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
             currentZoom = 1f
             binding.focusRing.clear()
-            binding.subjectOverlay.clear()
-            salient = null
-            score = null
             startCamera()
         }
 
@@ -1022,7 +1218,7 @@ class MainActivity : AppCompatActivity() {
         binding.toggleScore.setOnClickListener {
             showScore = !showScore
             styleToggle(binding.toggleScore, showScore)
-            renderScoreBar(salient, score, moving = false)
+            renderScoreBar()
         }
         styleToggle(binding.toggleScore, showScore)
 
@@ -1045,14 +1241,9 @@ class MainActivity : AppCompatActivity() {
             prefStore.clear()
             CompositionScorer.setPersonalWeights(null)
             renderPrefStatus()
-            score = salient?.let {
-                CompositionScorer.score(
-                    it,
-                    frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg,
-                    frameAnalyzer.horizonConfidence > 0.2f
-                )
-            }
-            renderScoreBar(salient, score, moving = false)
+            clearCompositionFeedback()
+            motionDetector.forceNextRefresh()
+            scoreMotionDetector.forceNextRefresh()
             Toast.makeText(this, "已忘掉全部偏好", Toast.LENGTH_SHORT).show()
         }
         renderPrefStatus()
@@ -1078,61 +1269,38 @@ class MainActivity : AppCompatActivity() {
      */
     private fun onTeachPreference(liked: Boolean) {
         val s = salient
-        val sc = score
-        if (s == null || sc == null) {
+        if (s == null || lastDetection == null) {
             Toast.makeText(this, "先对准一个主体再评价", Toast.LENGTH_SHORT).show()
             return
         }
-        // 移动中分数不可信，此时的教学样本会污染模型
-        if (!motionDetector.settled) {
+        if (!motionDetector.settled || scoreFeedback.interrupted) {
             Toast.makeText(this, "画面还在动，停稳再评价", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val before = CompositionScorer.currentWeights().copyOf()
-        prefLearner.feedback(floatArrayOf(sc.thirds, sc.size, sc.boundary, sc.level), liked)
-
-        // 样本数跨过门槛时，教学才真正开始生效
-        val wasReady = CompositionScorer.personalized
-        prefLearner.feedback(floatArrayOf(sc.thirds, sc.size, sc.boundary, sc.level), liked)
+        val sample = CompositionScorer.score(s, calibratedHorizon, horizonValid)
+        val before = CompositionScorer.currentWeights()
+        val wasReady = prefLearner.ready
+        prefLearner.feedback(sample.features(), liked)
         CompositionScorer.setPersonalWeights(prefLearner.weights)
-        val becameReady = !wasReady && prefLearner.ready
         prefStore.save(prefLearner)
-
         renderPrefStatus()
 
-        if (becameReady) {
-            // 权重变了 → 立刻按新权重重算当前分数，让用户看到"它变了"
-            val newScore = CompositionScorer.score(
-                s,
-                frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg,
-                frameAnalyzer.horizonConfidence > 0.2f
-            )
-            score = newScore
-            renderScoreBar(s, newScore, moving = false)
-
-            val msg = describeShift(before)
-            Toast.makeText(
-                this,
-                "开始按你的偏好打分：$msg",
-                Toast.LENGTH_LONG
-            ).show()
-        } else if (prefLearner.ready) {
-            val newScore = CompositionScorer.score(
-                s,
-                frameAnalyzer.horizonAngle - calibration.sensorOffsetDeg,
-                frameAnalyzer.horizonConfidence > 0.2f
-            )
-            score = newScore
-            renderScoreBar(s, newScore, moving = false)
-            Toast.makeText(this, "记住了（${prefLearner.samples} 条）", Toast.LENGTH_SHORT).show()
+        if (prefLearner.ready) {
+            val newScore = CompositionScorer.score(s, calibratedHorizon, horizonValid)
+            val nowMs = SystemClock.elapsedRealtime()
+            scoreFeedback.reset()
+            scoreFeedback.update(newScore, nowMs)
+            renderScoreBar(nowMs)
+            val msg = if (wasReady) {
+                "记住了（" + prefLearner.samples + " 条）"
+            } else {
+                "开始按你的偏好打分：" + describeShift(before)
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         } else {
             val left = PreferenceLearner.MIN_SAMPLES - prefLearner.samples
-            Toast.makeText(
-                this,
-                "记住了，再教它 $left 次就开始个性化",
-                Toast.LENGTH_SHORT
-            ).show()
+            Toast.makeText(this, "记住了，再教它 $left 次就开始个性化", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1205,6 +1373,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 打开/关闭设置面板，带淡入动画 */
     private fun setSettingsOpen(open: Boolean) {
+        if (open && framingOpen) setFramingOpen(false)
         val panel = binding.settingsPanel
         if (open) {
             panel.visibility = View.VISIBLE
@@ -1221,13 +1390,26 @@ class MainActivity : AppCompatActivity() {
 
     private fun takePhoto() {
         val capture = imageCapture ?: return
+        if (captureInProgress) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            legacyPhotoPermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        captureInProgress = true
+
+        val wantsFramedCopy = framingOpen && focusFraming
+        val proposal = currentFraming(SystemClock.elapsedRealtime())
+        val selectedPatch = lastDetection?.lock?.patch
+        val viewAspect = binding.previewView.width.toFloat() / binding.previewView.height.coerceAtLeast(1)
 
         // 快门动画
         binding.flashOverlay.animate().alpha(0.72f).setDuration(55).withEndAction {
             binding.flashOverlay.animate().alpha(0f).setDuration(190).start()
         }.start()
 
-        val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val name = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_$name")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
@@ -1240,21 +1422,47 @@ class MainActivity : AppCompatActivity() {
             contentResolver,
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             values
-        ).build()
+        ).setMetadata(ImageCapture.Metadata().apply {
+            isReversedHorizontal = lensFacing == CameraSelector.LENS_FACING_FRONT
+        }).build()
 
         capture.takePicture(
             options,
             cameraExecutor,
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    lastSavedUri = output.savedUri
+                    val original = output.savedUri
+                    if (original != null) {
+                        runCatching { photoStore.captureSummary(original) }.getOrNull()
+                            ?.let { AppLog.i("Capture", "原片 $it") }
+                    }
+                    val copy = if (original != null && proposal != null && selectedPatch != null && viewAspect > 0f) {
+                        runCatching {
+                            photoStore.saveCopy(original, "IMG_${name}_构图.jpg", proposal, selectedPatch, viewAspect)
+                        }.onFailure { AppLog.e("Framing", "构图副本保存失败: " + it.message) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val thumbnail = original?.let { runCatching { photoStore.thumbnail(it) }.getOrNull() }
                     runOnUiThread {
-                        output.savedUri?.let { showThumbnail(it) }
+                        captureInProgress = false
+                        if (isDestroyed) return@runOnUiThread
+                        if (original != null) showThumbnail(original, thumbnail, copy)
+                        if (wantsFramedCopy && original != null) {
+                            val message = if (copy != null) {
+                                "已存两张 · 点缩略图看原片，长按看构图"
+                            } else {
+                                "已保存原片 · 未生成构图副本"
+                            }
+                            Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
                     runOnUiThread {
+                        captureInProgress = false
+                        if (isDestroyed) return@runOnUiThread
                         Toast.makeText(this@MainActivity, "保存失败：${exception.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -1262,35 +1470,47 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun showThumbnail(uri: Uri) {
+    private fun showThumbnail(original: Uri, bitmap: Bitmap?, compositionCopy: Uri?) {
         try {
-            val bmp = contentResolver.openInputStream(uri)?.use {
-                android.graphics.BitmapFactory.decodeStream(it)
-            }
-            if (bmp != null) {
-                binding.thumb.setImageBitmap(bmp)
-                binding.thumb.visibility = View.VISIBLE
-            }
-            binding.thumb.setOnClickListener {
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "image/*")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            binding.thumb.setImageBitmap(bitmap)
+            binding.thumb.visibility = if (bitmap == null) View.INVISIBLE else View.VISIBLE
+            binding.thumb.contentDescription = if (compositionCopy == null) "查看原片" else "点按查看原片，长按查看构图副本"
+            binding.thumb.setOnClickListener { openSavedPhoto(original) }
+            binding.thumb.setOnLongClickListener(compositionCopy?.let { uri ->
+                View.OnLongClickListener {
+                    openSavedPhoto(uri)
+                    true
                 }
-                try { startActivity(intent) } catch (e: Exception) { /* 无图库 App */ }
-            }
+            })
+            binding.thumb.isLongClickable = compositionCopy != null
         } catch (e: Exception) {
             // 缩略图失败不影响主流程
         }
     }
 
+    private fun openSavedPhoto(uri: Uri) {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "image/*")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { startActivity(intent) }
+    }
+
     override fun onResume() {
         super.onResume()
+        previewActive = true
         sensorLevel.start()
+        gyroTracker?.start()
+        startFrameLoop()
     }
 
     override fun onPause() {
-        super.onPause()
+        previewActive = false
+        stopFrameLoop()
         sensorLevel.stop()
+        gyroTracker?.stop()
+        resetTracking()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -1300,10 +1520,10 @@ class MainActivity : AppCompatActivity() {
         gyroTracker = null
         sensorLevel.stop()
         sensorLevel.onReading = null
-        frameAnalyzer.onMetrics = null
-        frameAnalyzer.frameTap = null
-        subjectPipeline.onSalient = null
-        subjectPipeline.close()
+        cameraGeneration++
+        frameAnalyzer?.enabled = false
+        imageAnalysis?.clearAnalyzer()
+        cameraProvider?.unbindAll()
         cameraExecutor.shutdown()
         analysisExecutor.shutdown()
     }

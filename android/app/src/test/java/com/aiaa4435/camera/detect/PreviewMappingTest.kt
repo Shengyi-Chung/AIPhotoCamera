@@ -1,5 +1,8 @@
 package com.aiaa4435.camera.detect
 
+import java.nio.ByteBuffer
+import org.junit.Assert.assertArrayEquals
+
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -15,6 +18,28 @@ import org.junit.Test
  * 框会横向拉伸 / 偏移 —— 这是实拍里肉眼可见的 bug。
  */
 class PreviewMappingTest {
+
+    @Test
+    fun `samples noncentral crop, row padding and rotated mirrored display`() {
+        // Two cropped columns at x=1,2: [2,3], [6,7], [10,11].
+        val plane = ByteBuffer.wrap(byteArrayOf(99, 1, 2, 3, 4, 0, 5, 6, 7, 8, 0, 9, 10, 11, 12, 0))
+        plane.position(1)
+        val gray = ByteArray(6)
+        val cases = listOf(
+            Triple(0, false, byteArrayOf(2, 3, 6, 7, 10, 11)),
+            Triple(90, false, byteArrayOf(10, 6, 2, 11, 7, 3)),
+            Triple(90, true, byteArrayOf(2, 6, 10, 3, 7, 11)),
+            Triple(180, false, byteArrayOf(11, 10, 7, 6, 3, 2)),
+            Triple(270, false, byteArrayOf(3, 7, 11, 2, 6, 10))
+        )
+        for ((rotation, mirror, expected) in cases) {
+            val size = PreviewMapping.samplePlane(plane, 5, 1, 1, 0, 2, 3, rotation, mirror, gray)
+            assertArrayEquals(expected, gray)
+            assertEquals(if (rotation % 180 == 0) 2 else 3, size.width)
+            assertEquals(if (rotation % 180 == 0) 3 else 2, size.height)
+            assertEquals(1, plane.position())
+        }
+    }
 
     @Test
     fun `视图比帧更宽时裁掉上下`() {

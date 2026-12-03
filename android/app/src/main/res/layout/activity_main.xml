@@ -50,6 +50,21 @@
             android:layout_height="wrap_content"
             android:layout_gravity="top">
 
+            <Button
+                android:id="@+id/btnFraming"
+                style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="44dp"
+                android:layout_gravity="start|top"
+                android:layout_marginStart="16dp"
+                android:layout_marginTop="24dp"
+                android:background="@drawable/bg_tool_chip"
+                android:minWidth="0dp"
+                android:paddingHorizontal="14dp"
+                android:text="构图方案"
+                android:textColor="#A6F1E1"
+                android:textSize="13sp" />
+
             <ImageButton
                 android:id="@+id/btnSettings"
                 android:layout_width="42dp"
@@ -62,6 +77,58 @@
                 android:padding="10dp"
                 android:src="@drawable/ic_settings" />
         </FrameLayout>
+
+        <LinearLayout
+            android:id="@+id/framingPanel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom"
+            android:layout_marginHorizontal="12dp"
+            android:layout_marginBottom="12dp"
+            android:background="#EE0B0F14"
+            android:clickable="true"
+            android:orientation="vertical"
+            android:padding="8dp"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnFramingContext"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_toggle_on"
+                    android:text="保留环境"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnFramingSubject"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_toggle_off"
+                    android:text="突出主体"
+                    android:textColor="#B3FFFFFF"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/framingAdvice"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:minHeight="32dp"
+                android:paddingTop="4dp"
+                android:textColor="#EEEEEE"
+                android:textSize="12sp" />
+        </LinearLayout>
 
         <!-- ==================== 折叠设置面板（从顶部滑出） ==================== -->
         <LinearLayout

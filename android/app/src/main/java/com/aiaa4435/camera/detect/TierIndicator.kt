@@ -21,7 +21,7 @@ package com.aiaa4435.camera.detect
  * 只在**停稳时**更新，并且 3 秒后自动消失——
  * 持续显示会变成需要一直处理的信号，而我们想要的是"按需查看"。
  */
-class TierIndicator {
+class TierIndicator(private val hysteresisPoints: Int = 0) {
 
     enum class Tier(val label: String, val min: Int) {
         EXCELLENT("优秀", 85),
@@ -59,8 +59,8 @@ class TierIndicator {
      */
     fun push(score: Int, nowMs: Long = android.os.SystemClock.elapsedRealtime()): Boolean {
         val newTier = when {
-            score >= Tier.EXCELLENT.min -> Tier.EXCELLENT
-            score >= Tier.GOOD.min -> Tier.GOOD
+            score >= threshold(Tier.EXCELLENT) -> Tier.EXCELLENT
+            score >= threshold(Tier.GOOD) -> Tier.GOOD
             else -> Tier.FAIR
         }
 
@@ -78,6 +78,11 @@ class TierIndicator {
         tier = newTier
         lastScore = score
         return changed
+    }
+
+    private fun threshold(target: Tier): Int {
+        val shown = tier ?: return target.min
+        return target.min + if (shown.min >= target.min) -hysteresisPoints else hysteresisPoints
     }
 
     /** 趋势符号是否还该显示（超过 3 秒自动消失） */
